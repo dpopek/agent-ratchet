@@ -178,8 +178,9 @@ def _check_transition_test_tampering(entries: list[tuple[str, str, str]], base_p
         old_is_test, new_is_test = is_test_filename(old_path), is_test_filename(new_path)
         if (not old_is_test and not new_is_test) or (status.startswith("D") and old_path in retired):
             continue
-        b_txt = git_show_text(f"{base_prefix}:{old_path}", cwd) if (old_is_test and not status.startswith("A")) else None
-        t_txt = git_show_text(f"{target_prefix}:{new_path}" if target_prefix else f":{new_path}", cwd) if (new_is_test and not status.startswith("D")) else None
+        # count_test_assertions counts only CODE_SCAN_EXTS; any other file under a test directory (images, video) counts 0 unread.
+        b_txt = git_show_text(f"{base_prefix}:{old_path}", cwd) if (old_is_test and old_path.endswith(CODE_SCAN_EXTS) and not status.startswith("A")) else None
+        t_txt = git_show_text(f"{target_prefix}:{new_path}" if target_prefix else f":{new_path}", cwd) if (new_is_test and new_path.endswith(CODE_SCAN_EXTS) and not status.startswith("D")) else None
         b_cnt = count_test_assertions(b_txt, old_path, strict=True) if b_txt is not None else 0
         t_cnt = count_test_assertions(t_txt, new_path, strict=True) if t_txt is not None else 0
         if status.startswith("D") and old_is_test:
