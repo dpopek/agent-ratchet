@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.4.2
+
+- Fixed: a binary file under a test directory no longer aborts a scan with exit 2.
+
 ## 4.4.1
 
 - Changed: PHP and Magento scan modules load only when the profile is active; no change in findings.
