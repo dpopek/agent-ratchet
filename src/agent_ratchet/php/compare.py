@@ -227,8 +227,10 @@ def _points(
     in_base, in_target = present
     gone = [f for f in left_base if key(f.identity["symbol"]) not in in_target]
     new = [f for f in left_target if key(f.identity["symbol"]) not in in_base]
-    for x, _ in _pair(gone, new, _same_directive):
-        left_target.remove(x)
+    # Strong pairs first: a declaration that only changed its class keeps its own fact, whatever the method order.
+    for ok in (_moved_with, _same_directive):
+        for x, _ in _pair(gone, new, ok):
+            left_target.remove(x)
     deferred = [x for x in new if _movable(x)] if moves is not None else []
     if moves is not None:
         if donate:
