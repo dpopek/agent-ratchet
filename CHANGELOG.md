@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.4.3
+
+- Fixed: an added PHP suppression could go unreported, depending on method order, when another method changed its class in the same file.
+
 ## 4.4.2
 
 - Fixed: a binary file under a test directory no longer aborts a scan with exit 2.
