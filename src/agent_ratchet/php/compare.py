@@ -20,6 +20,8 @@ UNKNOWN_ANCHOR, EXPANDED = "php_suppression_anchor_unknown", "php_suppression_ra
 REMOVED, WEAKENED, DEGRADED = "php_test_removed", "php_test_weakened", "php_parse_degraded"
 _SILENCEABLE = frozenset({ADDED, REBOUND, EXPANDED})
 _EMPTY = Analysis((), {})
+# (symbol, tool, codes) -> the suppression is forced by a framework contract, so it is no finding (silenceable only).
+Exempt = Callable[[str, str, tuple[str, ...]], bool]
 
 
 def _codes(f: CanonicalFact) -> tuple[str, ...]:
@@ -95,15 +97,18 @@ def _pair(
 class _Findings:
     """Findings keyed by (category, identity); a repeated identity collapses into one with a count."""
 
-    def __init__(self, path: str, exceptions: Sequence[Mapping[str, Any]]) -> None:
+    def __init__(self, path: str, exceptions: Sequence[Mapping[str, Any]], exempt: Exempt | None = None) -> None:
         self.path = path
         self.trusted = {(e["path"], e["symbol"], e["tool"], tuple(sorted(e["codes"]))) for e in exceptions}
+        self.exempt = exempt
         self.items: dict[tuple[str, str, str, tuple[str, ...]], list[int]] = {}
 
     def add(self, category: str, f: CanonicalFact) -> None:
         tool = f.identity.get("tool", "")
         key = (category, _symbol(f), tool, _codes(f))
         if category in _SILENCEABLE and (self.path, *key[1:]) in self.trusted:
+            return
+        if category in _SILENCEABLE and self.exempt is not None and self.exempt(*key[1:]):
             return
         entry = self.items.setdefault(key, [0, 1])
         entry[0] += 1
@@ -149,7 +154,7 @@ class PointMoves:
         self.gone: list[CanonicalFact] = []
         self.new: list[tuple[str, CanonicalFact]] = []
 
-    def violations(self, exceptions: Sequence[Mapping[str, Any]]) -> list[SlopViolation]:
+    def violations(self, exceptions: Sequence[Mapping[str, Any]], exempt: Exempt | None = None) -> list[SlopViolation]:
         """`php_suppression_added` for every new fact no gone fact pairs with (greedy, collection order)."""
         gone = list(self.gone)
         per_path: dict[str, _Findings] = {}
@@ -158,7 +163,7 @@ class PointMoves:
             if idx is not None:
                 gone.pop(idx)
                 continue
-            per_path.setdefault(path, _Findings(path, exceptions)).add(ADDED, f)
+            per_path.setdefault(path, _Findings(path, exceptions, exempt)).add(ADDED, f)
         return [v for out in per_path.values() for v in out.violations()]
 
 
@@ -407,10 +412,12 @@ def compare_php_analyses(
     exceptions: Sequence[Mapping[str, Any]],
     renamed: bool = False,
     moves: PointMoves | None = None,
+    exempt: Exempt | None = None,
 ) -> list[SlopViolation]:
     """`compare_php_entry` on analyses already made by `analyze_pair` (the scan reuses them for the test delta).
 
     `moves`: collect cross-file move candidates instead of reporting them; the caller reports `moves.violations`.
+    `exempt`: a framework profile's predicate for forced suppressions; pass the same one to `moves.violations`.
     """
     b = base or _EMPTY
     if target is None:
@@ -422,7 +429,7 @@ def compare_php_analyses(
         return [_decode_violation(target_path, "TARGET")]
     key = _symbol_key(b, t, renamed)
     degraded, dead = _degraded(b, t, target_path, key)  # only symbols that already block are skipped below
-    out = _Findings(target_path, exceptions)
+    out = _Findings(target_path, exceptions, exempt)
 
     def pick(kind: str) -> tuple[list[CanonicalFact], list[CanonicalFact]]:
         return _live(b, kind, dead, key), _live(t, kind, dead, key)
