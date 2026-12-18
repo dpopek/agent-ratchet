@@ -16,6 +16,7 @@ CODE = "PHPMD.UnusedFormalParameter"
 PHP_PATHS = ("app/code/",)
 P = "Acme\\ModA\\Plugin\\P"
 Q = "Acme\\ModB\\Plugin\\Q"
+REGISTRATION = "<?php\n\\Magento\\Framework\\Component\\ComponentRegistrar::register(\\Magento\\Framework\\Component\\ComponentRegistrar::MODULE, 'Acme_Mod', __DIR__);\n"
 
 
 def _di(*plugins: str) -> str:
@@ -33,7 +34,7 @@ def _repo(tmp_path: Path, files: dict[str, str | bytes], *, register: bool = Tru
     repo = _init_guard_repo(str(tmp_path / "repo"))
     if register:  # a di.xml counts only in a registered module, so give every fixture module its registration.php
         roots = {path.split("/etc/")[0] for path in files if path.endswith("/di.xml")}
-        files = {**{f"{root}/registration.php": "<?php\n" for root in roots}, **files}
+        files = {**{f"{root}/registration.php": REGISTRATION for root in roots}, **files}
     _commit_files(repo, "base", files, include_guards=True)
     return repo
 
@@ -141,7 +142,7 @@ def test_index_mode_reads_staged_di_xml(tmp_path: Path) -> None:
     assert plugin_types("", PHP_PATHS, str(repo)) == frozenset()
     _git(repo, "add", "app/code/Acme/ModA/etc/di.xml")
     assert plugin_types("", PHP_PATHS, str(repo)) == frozenset()  # the module is not registered in the index yet
-    _write_files(repo, {"app/code/Acme/ModA/registration.php": "<?php\n"})
+    _write_files(repo, {"app/code/Acme/ModA/registration.php": REGISTRATION})
     _git(repo, "add", "app/code/Acme/ModA/registration.php")
     assert plugin_types("", PHP_PATHS, str(repo)) == frozenset({P})
     assert plugin_types("HEAD", PHP_PATHS, str(repo)) == frozenset()
@@ -186,13 +187,36 @@ def test_di_xml_magento_would_never_load_declares_nothing(tmp_path: Path) -> Non
     repo = _repo(
         tmp_path,
         {
-            "app/code/Acme/ModA/registration.php": "<?php\n",
+            "app/code/Acme/ModA/registration.php": REGISTRATION,
             "app/code/Acme/ModA/etc/bogusarea/di.xml": _di(_plugin("a", P)),  # not a Magento area
             "app/code/Acme/ModA/etc/global/di.xml": _di(_plugin("g", P)),  # global scope is etc/di.xml, not a directory
             "app/code/Acme/ModA/Test/Unit/_files/etc/di.xml": _di(_plugin("b", P)),  # fixture below a module
             "app/code/Acme/Notes/etc/di.xml": _di(_plugin("c", P)),  # no registration.php: not a module
-            "app/code/Acme/ModB/registration.php": "<?php\n",
+            "app/code/Acme/ModB/registration.php": REGISTRATION,
             "app/code/Acme/ModB/etc/adminhtml/di.xml": _di(_plugin("d", Q)),
+        },
+        register=False,
+    )
+    assert plugin_types("HEAD", PHP_PATHS, str(repo)) == frozenset({Q})
+
+
+def test_planted_or_non_module_registration_declares_nothing(tmp_path: Path) -> None:
+    require_magento()
+    from agent_ratchet.magento.plugin_exempt import plugin_types
+
+    theme = "<?php\nuse Magento\\Framework\\Component\\ComponentRegistrar;\nComponentRegistrar::register(ComponentRegistrar::THEME, 'frontend/A/t', __DIR__);\n"
+    repo = _repo(
+        tmp_path,
+        {
+            "app/code/Acme/ModA/registration.php": REGISTRATION,
+            "app/code/Acme/ModA/Test/Unit/_files/registration.php": REGISTRATION,  # nested below a registered module
+            "app/code/Acme/ModA/Test/Unit/_files/etc/di.xml": _di(_plugin("a", P)),
+            "app/code/Acme/Empty/registration.php": "<?php\n",  # registers nothing
+            "app/code/Acme/Empty/etc/di.xml": _di(_plugin("b", P)),
+            "app/code/Acme/Theme/registration.php": theme,  # a theme: Magento loads no di.xml from it
+            "app/code/Acme/Theme/etc/di.xml": _di(_plugin("c", P)),
+            "app/code/Acme/ModB/registration.php": "<?php\n\\Magento\\Framework\\Component\\ComponentRegistrar::register('module', 'Acme_ModB', __DIR__);\n",
+            "app/code/Acme/ModB/etc/di.xml": _di(_plugin("d", Q)),
         },
         register=False,
     )
