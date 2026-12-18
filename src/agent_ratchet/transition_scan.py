@@ -17,7 +17,7 @@ from agent_ratchet.git_guard_io import (
     parse_python, visit_bounded, verify_audit_guard_config_monotonicity, verify_commit_ref,
 )
 from agent_ratchet.lock_policy import LOCK_PATH, adopted_guard_files, lock_check_is_local, verify_lock_transition
-from agent_ratchet.php.scope import php_profile_active
+from agent_ratchet.php.scope import DEFAULT_PHP_PATHS, php_profile_active
 from agent_ratchet.refactoring_guard import compare_ast_snapshots
 from agent_ratchet.slop_text_scan import scan_diff_for_shortcut_escapes, scan_text_for_slop
 from agent_ratchet.source_metrics import (
@@ -307,9 +307,13 @@ def _evaluate_transition(
     if diff_text:
         violations.extend(scan_diff_for_shortcut_escapes(diff_text, fixture_paths=fixtures))
     violations.extend(_check_transition_test_tampering(entries, base_ref, target_prefix, cwd=cwd))
+    php_exempt = None
+    if "magento" in cfg.get("frameworks", ()):
+        from agent_ratchet.magento.plugin_exempt import PluginExemption
+        php_exempt = PluginExemption(target_prefix, cfg.get("php_paths", DEFAULT_PHP_PATHS), cwd)
     if php_profile_active(cfg):
         from agent_ratchet.php.scan import php_transition_violations
-        violations.extend(php_transition_violations(entries, base_ref, target_prefix, base_cfg, cfg, cwd=cwd))
+        violations.extend(php_transition_violations(entries, base_ref, target_prefix, base_cfg, cfg, cwd=cwd, exempt=php_exempt))
     if "magento" in cfg.get("frameworks", ()):
         from agent_ratchet.magento.scan import magento_transition_violations
         violations.extend(magento_transition_violations(entries, base_ref, target_prefix, base_cfg, cfg, cwd=cwd))

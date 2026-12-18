@@ -569,3 +569,50 @@ def test_transition_parses_each_blob_once(monkeypatch) -> None:
     cfg = {"languages": ["php"], "frameworks": [], "php_paths": ["app/code/"]}
     assert scan.php_transition_violations([("M", PATH, PATH)], "BASE", "", cfg, cfg) == []
     assert sorted(parsed) == sorted(blobs.values())
+
+
+# --- `exempt` predicate (framework-supplied; design 2026-12-18 Magento plugin methods) ---------------
+
+_UNUSED = "    /** @SuppressWarnings(PHPMD.UnusedFormalParameter) */\n"
+
+
+def _plugin(doc: str = "") -> str:
+    return (
+        "<?php\nnamespace V\\M\\Plugin;\nclass P\n{\n"
+        f"{doc}    public function afterGet($subject, $result)\n    {{\n        return $result;\n    }}\n}}\n"
+    )
+
+
+def _exempt_cats(base, target, exempt, renamed=False):
+    require_php()
+    from agent_ratchet.php.compare import analyze_pair, compare_php_analyses
+
+    b, t = analyze_pair(None if base is None else base.encode(), target.encode(), None if base is None else PATH, PATH)
+    return [v.category for v in compare_php_analyses(b, t, PATH, [], renamed=renamed, exempt=exempt)]
+
+
+def test_exempt_silences_added_suppression() -> None:
+    assert _exempt_cats(_plugin(), _plugin(_UNUSED), None) == ["php_suppression_added"]
+    assert _exempt_cats(_plugin(), _plugin(_UNUSED), lambda symbol, tool, codes: True) == []
+    assert _exempt_cats(None, _plugin(_UNUSED), lambda symbol, tool, codes: True) == []
+
+
+def test_exempt_false_keeps_finding() -> None:
+    assert _exempt_cats(_plugin(), _plugin(_UNUSED), lambda symbol, tool, codes: False) == ["php_suppression_added"]
+
+
+def test_exempt_receives_full_symbol_tool_and_codes() -> None:
+    seen: list[tuple[str, str, tuple[str, ...]]] = []
+    _exempt_cats(_plugin(), _plugin(_UNUSED), lambda *args: seen.append(args) or False)
+    assert seen == [("V\\M\\Plugin\\P::afterGet", "phpmd", ("PHPMD.UnusedFormalParameter",))]
+
+
+def test_exempt_receives_full_symbol_on_renamed_entry() -> None:
+    seen: list[tuple[str, str, tuple[str, ...]]] = []
+    assert _exempt_cats(_plugin(), _plugin(_UNUSED), lambda *args: seen.append(args) or True, renamed=True) == []
+    assert seen == [("V\\M\\Plugin\\P::afterGet", "phpmd", ("PHPMD.UnusedFormalParameter",))]
+
+
+def test_exempt_does_not_silence_unknown_anchor() -> None:
+    target = _m("a();\n// @phpstan-ignore foo.bar")
+    assert _exempt_cats(_m("a();"), target, lambda symbol, tool, codes: True) == ["php_suppression_anchor_unknown"]

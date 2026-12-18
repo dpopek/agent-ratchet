@@ -219,6 +219,12 @@ Scope and exceptions in `scripts/audit/audit_guard_config.json`:
   already in the base config; an entry added in the same change has no effect. Malformed or duplicate entries
   are a config error (exit 2). Exceptions apply per identity, not per occurrence: one entry covers every
   directive with that `path`, `symbol`, `tool` and `codes`, including ones added later.
+- With `frameworks: ["magento"]`, one suppression needs no entry: `@SuppressWarnings(PHPMD.UnusedFormalParameter)`
+  on a `before*`, `after*` or `around*` method of a class declared as a `<plugin>` `type` in an in-scope `di.xml`
+  of the target tree (the plugin signature is fixed by Magento). The `di.xml` must sit in `etc/` or a Magento
+  area directory, directly beside a `registration.php` that registers a module and is not nested in another
+  registered component; a disabled plugin counts; an unreadable `di.xml` exempts nothing. Any other code, method or class is reported as usual, so an overridden method still needs a
+  `php_suppression_exceptions` entry.
 - Agent-ratchet before 4.1 rejects `php_paths` and `php_suppression_exceptions` as unknown keys, and CI runs
   the base lock. Merge the `guard.lock` bump to 4.1 first, then add these keys in a separate change.
 - Configs of PHP quality tools (phpstan, phpcs, phpunit, psalm, phpmd, php-cs-fixer, rector, captainhook)

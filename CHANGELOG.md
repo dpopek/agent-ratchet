@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.5.0
+
+- Magento: the PHPMD unused-parameter suppression on DI-declared plugin methods is no longer reported.
+
 ## 4.4.3
 
 - Fixed: an added PHP suppression could go unreported, depending on method order, when another method changed its class in the same file.

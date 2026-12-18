@@ -337,3 +337,17 @@ def test_new_method_after_a_reclassed_one_is_flagged():  # the same change in th
 def test_per_entry_finding_names_the_new_method_not_the_reclassed_one():  # exceptions are keyed by symbol
     found = _run([("app/A.php", _cls("X", _TOKEN), _cls("Y", _EVIL + "\n\n" + _TOKEN))], with_moves=False)
     assert [m.rsplit("::", 1)[-1] for m in _added_messages(found)] == ["evil"]
+
+
+def test_point_moves_violations_honour_exempt():  # a deferred new fact goes through the same `exempt` predicate
+    require_php()
+    from agent_ratchet.php import compare as C
+
+    moves = C.PointMoves()
+    fresh = _cls("Fresh", _meth("brandNew", IGN + "        return $result;")).encode()
+    ban, tan = C.analyze_pair(None, fresh, None, "app/Fresh.php")
+    assert C.compare_php_analyses(ban, tan, "app/Fresh.php", [], moves=moves, exempt=lambda *a: True) == []
+    seen = []
+    assert moves.violations([], exempt=lambda *a: seen.append(a) or True) == []
+    assert seen == [("Acme\\Shop\\Model\\Fresh::brandNew", "phpcs", ("Generic.Sample.Rule",))]
+    assert [v.category for v in moves.violations([], exempt=lambda *a: False)] == ["php_suppression_added"]

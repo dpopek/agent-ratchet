@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from agent_ratchet.ast_safety import GuardAnalysisError
@@ -52,11 +52,13 @@ def php_transition_violations(
     base_cfg: Mapping[str, Any],
     cfg: Mapping[str, Any],
     cwd: str | None = None,
+    exempt: Callable[[str, str, tuple[str, ...]], bool] | None = None,
 ) -> list[SlopViolation]:
     """PHP findings for one transition; empty unless the TARGET config requests the php/magento profile.
 
     Trusted suppression exceptions come from the BASE config only (an entry added by the assessed change never
     applies). Under an external config both configs are the operator file, so it is the trust anchor for both refs.
+    `exempt` is a framework's built-in exemption predicate (symbol, tool, codes), supplied by the caller's gate.
     """
     if not php_profile_active(cfg):
         return []
@@ -89,7 +91,8 @@ def php_transition_violations(
             continue
         path = target_path or base_path or ""
         base_an, target_an = analyze_pair(base_bytes, target_bytes, base_path, path)
-        per_entry = compare_php_analyses(base_an, target_an, path, exceptions, renamed=renamed, moves=None if target_path in copies else moves)
+        entry_moves = None if target_path in copies else moves
+        per_entry = compare_php_analyses(base_an, target_an, path, exceptions, renamed=renamed, moves=entry_moves, exempt=exempt)
         found.extend(v for v in per_entry if v.category != REMOVED)  # removals are decided across all entries below
         if shadow and target_an is not None and target_path:
             _shadow_counts(target_path, target_an)
@@ -102,5 +105,5 @@ def php_transition_violations(
         removed_all.extend(removed)
         added_all.extend(added)
     found.extend(compare_php_tests_across(removed_all, added_all))
-    found.extend(moves.violations(exceptions))
+    found.extend(moves.violations(exceptions, exempt))
     return sorted(found, key=_sort_key)
