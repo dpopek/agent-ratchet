@@ -188,6 +188,7 @@ def test_di_xml_magento_would_never_load_declares_nothing(tmp_path: Path) -> Non
         {
             "app/code/Acme/ModA/registration.php": "<?php\n",
             "app/code/Acme/ModA/etc/bogusarea/di.xml": _di(_plugin("a", P)),  # not a Magento area
+            "app/code/Acme/ModA/etc/global/di.xml": _di(_plugin("g", P)),  # global scope is etc/di.xml, not a directory
             "app/code/Acme/ModA/Test/Unit/_files/etc/di.xml": _di(_plugin("b", P)),  # fixture below a module
             "app/code/Acme/Notes/etc/di.xml": _di(_plugin("c", P)),  # no registration.php: not a module
             "app/code/Acme/ModB/registration.php": "<?php\n",

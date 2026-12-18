@@ -38,6 +38,8 @@ def plugin_types(target_prefix: str, php_paths: Sequence[str], cwd: str | None =
         # Only a `di.xml` Magento would load declares a plugin: a registered module, a real area.
         if location is None or location[1] not in _AREAS or f"{location[0]}/registration.php" not in listed:
             continue
+        if path.endswith("/etc/global/di.xml"):  # the global scope is `etc/di.xml`; Magento has no `global` directory
+            continue
         blob = git_cat_bytes(f"{target_prefix}:{path}" if target_prefix else f":{path}", cwd)
         if blob is None:
             continue
