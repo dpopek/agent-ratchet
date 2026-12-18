@@ -16,7 +16,8 @@ from guard_fleet.classify.tree import module_name  # noqa: E402 -- guard_fleet()
 
 ROOT = Path(__file__).resolve().parents[1]
 SCAN_SURFACE = {"agent_ratchet.php.scan": Level.PHP, "agent_ratchet.magento.scan": Level.MAGENTO,
-                "agent_ratchet.magento.di": Level.MAGENTO, "agent_ratchet.magento.xml_safe": Level.MAGENTO}
+                "agent_ratchet.magento.di": Level.MAGENTO, "agent_ratchet.magento.xml_safe": Level.MAGENTO,
+                "agent_ratchet.magento.plugin_exempt": Level.MAGENTO}
 
 
 def test_scan_modules_are_surface_on_this_tree():
