@@ -332,3 +332,8 @@ def test_new_method_before_a_reclassed_one_does_not_take_its_suppression():  # R
 def test_new_method_after_a_reclassed_one_is_flagged():  # the same change in the other method order
     found = _run([("app/A.php", _cls("X", _TOKEN), _cls("Y", _TOKEN + "\n\n" + _EVIL)), _DONOR])
     assert [m.rsplit("::", 1)[-1] for m in _added_messages(found)] == ["evil"]
+
+
+def test_per_entry_finding_names_the_new_method_not_the_reclassed_one():  # exceptions are keyed by symbol
+    found = _run([("app/A.php", _cls("X", _TOKEN), _cls("Y", _EVIL + "\n\n" + _TOKEN))], with_moves=False)
+    assert [m.rsplit("::", 1)[-1] for m in _added_messages(found)] == ["evil"]
