@@ -1,0 +1,58 @@
+"""PHPMD unused-parameter suppressions on Magento plugin methods are not suppression findings.
+
+A plugin method's signature is fixed by the framework (`before*`/`after*`/`around*` receive the subject and the
+intercepted arguments), so `@SuppressWarnings(PHPMD.UnusedFormalParameter)` there is forced, not a shortcut.
+The class must be declared as a plugin in an in-scope `di.xml` of the TARGET tree; an unreadable or malformed
+`di.xml` declares nothing (fail closed).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+
+from agent_ratchet.git_guard_io import git_cat_bytes, list_snapshot_files
+
+CODE = "PHPMD.UnusedFormalParameter"
+_METHOD = re.compile(r"(?:before|after|around)[A-Z]")
+
+
+def is_candidate(symbol: str, tool: str, codes: tuple[str, ...]) -> bool:
+    """The suppression is phpmd, exactly `CODE`, on a method named like a plugin method (no `di.xml` is read)."""
+    if tool != "phpmd" or codes != (CODE,):
+        return False
+    _, sep, method = symbol.partition("::")
+    return bool(sep) and _METHOD.match(method) is not None
+
+
+def plugin_types(target_prefix: str, php_paths: Sequence[str], cwd: str | None = None) -> frozenset[str]:
+    """Class names declared as `<plugin type>` in the in-scope `di.xml` files of the TARGET tree (index when empty)."""
+    from agent_ratchet.magento.di import PLUGIN, analyze_di, di_location
+
+    found: set[str] = set()
+    for path in list_snapshot_files(target_prefix, cwd):
+        location = di_location(path, php_paths)
+        if location is None:
+            continue
+        blob = git_cat_bytes(f"{target_prefix}:{path}" if target_prefix else f":{path}", cwd)
+        if blob is None:
+            continue
+        for fact in analyze_di(blob, path, *location).facts:
+            if fact.kind == PLUGIN and fact.payload["type"]:
+                found.add(fact.payload["type"])
+    return frozenset(found)
+
+
+class PluginExemption:
+    """`exempt` predicate for `php.compare`; lists and reads the TARGET `di.xml` files once, on the first candidate."""
+
+    def __init__(self, target_prefix: str, php_paths: Sequence[str], cwd: str | None = None) -> None:
+        self._args = (target_prefix, php_paths, cwd)
+        self._types: frozenset[str] | None = None
+
+    def __call__(self, symbol: str, tool: str, codes: tuple[str, ...]) -> bool:
+        if not is_candidate(symbol, tool, codes):
+            return False
+        if self._types is None:
+            self._types = plugin_types(*self._args)
+        return symbol.partition("::")[0] in self._types
