@@ -1,9 +1,27 @@
 # agent-ratchet
 
-Shared quality and refactoring guards for Python repositories: the AI-slop
-scanner and the test-baseline integrity check, extracted from the in-repo guard
-(2.3.3) that consumers used to vendor under `scripts/audit/`. agent-ratchet ships
-it as one installable package with no runtime dependencies.
+A quality ratchet for repositories where coding agents write the changes. It
+compares a change with its base and fails when the change makes the code worse:
+new slop patterns, weakened or deleted tests, new suppressions, or a loosened
+guard configuration. Debt that was already there does not fail the run; adding
+to it does.
+
+- **Python** (always on): the AI-slop scanner (AST, topology, regex and diff
+  rules) and the test-baseline integrity check. Standard library only.
+- **PHP** (`agent-ratchet[php]`): diff-based rules for `.php` / `.phtml`, parsed
+  with tree-sitter. No PHP binary or Composer runs.
+- **Magento** (`agent-ratchet[magento]`): `di.xml` plugin rules on top of PHP.
+- **Quality-tool configs** (PHP and JS/TS: phpstan, phpcs, eslint, tsconfig and
+  others) are protected files: a change that touches them together with code
+  is rejected.
+
+A consumer pins one release by commit SHA in `guard.lock`, and CI judges a pull
+request with the lock and configuration of the trusted base, so a change cannot
+relax the rules it is judged by. `fleet/` holds guard-fleet, which rolls a
+release out to the consumers.
+
+The core package has no runtime dependencies; the `php` and `magento` extras
+add pinned ones.
 
 Renamed from `guard-core` in 3.1.0 (the PyPI name belongs to an unrelated
 project). The old names were removed in 4.0: `import guard_core` raises
