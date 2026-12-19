@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.5.1
+
+- Fixed: Magento: the plugin exemption no longer applies to a module registered only in a comment or to anonymous-class methods; a `di.xml` plugin type with a leading backslash or whitespace now matches.
+- Fixed: guard-fleet: a bump PR merged outside the fleet now lands; the fleet's own open PR is no longer reported as another PR.
+
 ## 4.5.0
 
 - Magento: the PHPMD unused-parameter suppression on DI-declared plugin methods is no longer reported.
