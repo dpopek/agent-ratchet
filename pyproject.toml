@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-ratchet"
 version = "4.5.0"
-description = "Shared quality and refactoring guards for Python repositories."
+description = "Quality ratchet for agent-written changes: Python, PHP and Magento guards."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
