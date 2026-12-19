@@ -174,3 +174,48 @@ def test_candidate_lists_the_target_tree_once(tmp_path: Path, monkeypatch: pytes
     exempt = plugin_exempt.PluginExemption(head, cfg["php_paths"], str(repo))
     assert php_transition_violations([("M", PLUGIN, PLUGIN)], base, head, cfg, cfg, cwd=str(repo), exempt=exempt) == []
     assert calls == [head]
+
+
+def _plugin_class(name: str, *methods: str) -> str:
+    return f"<?php\n\nnamespace Acme\\ModA\\Plugin;\n\nclass {name}\n{{\n" + "\n".join(methods) + "}\n"
+
+
+def _di_for(*classes: str) -> str:
+    plugins = "".join(f'        <plugin name="acme_{c.lower()}" type="Acme\\ModA\\Plugin\\{c}"/>\n' for c in classes)
+    return f'<?xml version="1.0"?>\n<config>\n    <type name="Magento\\Sales\\Model\\Order">\n{plugins}    </type>\n</config>\n'
+
+
+def _copy_violations(tmp_path: Path, declared: str):
+    """`C` entries come from callers passing `--find-copies`; the scanner's own diff uses `-M`, so feed the entry directly."""
+    from agent_ratchet.magento import plugin_exempt
+    from agent_ratchet.php.scan import php_transition_violations
+
+    copy = f"{MOD}/Plugin/Copy.php"
+    repo, base = _repo(tmp_path, {DI: _di_for("P"), PLUGIN: _php(_method("afterGet", UNUSED))})
+    added = _plugin_class("Copy", _method("afterGet", UNUSED), _method("beforeSave", UNUSED))  # the copy adds one directive
+    head = _commit_files(repo, "target", {DI: _di_for("P", declared), copy: added})
+    cfg = {**BASE_CONFIG, "php_paths": ["app/code/"]}
+    exempt = plugin_exempt.PluginExemption(head, cfg["php_paths"], str(repo))
+    return php_transition_violations([("C", PLUGIN, copy)], base, head, cfg, cfg, cwd=str(repo), exempt=exempt)
+
+
+def test_copied_plugin_file_with_declared_class_passes(tmp_path: Path) -> None:
+    assert _copy_violations(tmp_path, "Copy") == []
+
+
+def test_copied_plugin_file_with_undeclared_class_is_reported(tmp_path: Path) -> None:
+    assert [v.category for v in _copy_violations(tmp_path, "Other")] == ["php_suppression_added"]
+
+
+def _moved_directive_scan(tmp_path: Path, di: str):
+    """phpmd anchors are bound to the method name, so a directive moved between methods is an addition, never a REBOUND."""
+    base = {DI: di, PLUGIN: _php(_method("afterGet", UNUSED), _method("beforeSave"))}
+    return _scan(tmp_path, base, {PLUGIN: _php(_method("afterGet"), _method("beforeSave", UNUSED))})
+
+
+def test_directive_moved_between_methods_of_declared_plugin_passes(tmp_path: Path) -> None:
+    _assert_passes(_moved_directive_scan(tmp_path, DI_OK))
+
+
+def test_directive_moved_between_methods_of_undeclared_class_is_reported_as_added(tmp_path: Path) -> None:
+    _assert_one_added(_moved_directive_scan(tmp_path, DI_OK.replace("Plugin\\P", "Plugin\\Other")))

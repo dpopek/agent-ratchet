@@ -221,3 +221,77 @@ def test_planted_or_non_module_registration_declares_nothing(tmp_path: Path) -> 
         register=False,
     )
     assert plugin_types("HEAD", PHP_PATHS, str(repo)) == frozenset({Q})
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        "<?php\n// ComponentRegistrar::register(ComponentRegistrar::MODULE, 'Acme_Mod', __DIR__);\n",
+        "<?php\n/* ComponentRegistrar::register('module', 'Acme_Mod', __DIR__); */\n",
+        "<?php\n# ComponentRegistrar::MODULE\n",
+        "<?php\n/**\n * Registers the 'module' later.\n */\n",
+    ],
+)
+def test_commented_out_registration_declares_nothing(tmp_path: Path, registration: str) -> None:
+    require_magento()
+    from agent_ratchet.magento.plugin_exempt import plugin_types
+
+    repo = _repo(
+        tmp_path,
+        {"app/code/Acme/ModA/registration.php": registration, "app/code/Acme/ModA/etc/di.xml": _di(_plugin("a", P))},
+        register=False,
+    )
+    assert plugin_types("HEAD", PHP_PATHS, str(repo)) == frozenset()
+
+
+def test_registration_with_comments_and_a_real_call_still_counts(tmp_path: Path) -> None:
+    require_magento()
+    from agent_ratchet.magento.plugin_exempt import plugin_types
+
+    registration = "<?php\n// legacy\n/* old */\n" + REGISTRATION.removeprefix("<?php\n")
+    repo = _repo(
+        tmp_path,
+        {"app/code/Acme/ModA/registration.php": registration, "app/code/Acme/ModA/etc/di.xml": _di(_plugin("a", P))},
+        register=False,
+    )
+    assert plugin_types("HEAD", PHP_PATHS, str(repo)) == frozenset({P})
+
+
+@pytest.mark.parametrize("symbol", ["Acme\\ModA\\Plugin\\class@anonymous#0::afterGet", "Acme\\ModA\\Plugin\\class@anonymous#3::beforeSave"])
+def test_anonymous_class_method_is_not_a_candidate(symbol: str) -> None:
+    from agent_ratchet.magento.plugin_exempt import is_candidate
+
+    assert is_candidate(symbol, "phpmd", (CODE,)) is False
+
+
+def test_plugin_type_is_normalised_before_comparison(tmp_path: Path) -> None:
+    require_magento()
+    from agent_ratchet.magento.plugin_exempt import PluginExemption, plugin_types
+
+    repo = _repo(
+        tmp_path,
+        {
+            "app/code/Acme/ModA/etc/di.xml": _di(_plugin("a", f"  \\{P}\n  ")),
+            "app/code/Acme/ModB/etc/di.xml": _di(_plugin("b", f"\t{Q} ")),
+        },
+    )
+    assert plugin_types("HEAD", PHP_PATHS, str(repo)) == frozenset({P, Q})
+    exempt = PluginExemption("HEAD", PHP_PATHS, str(repo))
+    assert exempt(f"{P}::afterGet", "phpmd", (CODE,)) is True
+    assert exempt(f"{Q}::afterGet", "phpmd", (CODE,)) is True
+
+
+def test_package_with_etc_under_src_is_not_exempt(tmp_path: Path) -> None:
+    """Pinned: `registration.php` must sit directly beside `etc/`; a `src/etc/di.xml` layout is not widened to."""
+    require_magento()
+    from agent_ratchet.magento.plugin_exempt import plugin_types
+
+    repo = _repo(
+        tmp_path,
+        {
+            "app/code/Acme/ModA/registration.php": REGISTRATION,
+            "app/code/Acme/ModA/src/etc/di.xml": _di(_plugin("a", P)),
+        },
+        register=False,
+    )
+    assert plugin_types("HEAD", PHP_PATHS, str(repo)) == frozenset()
