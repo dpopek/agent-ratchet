@@ -186,11 +186,25 @@ class Lander:
         elif len(prs) == 1 and self._ours(prs[0]) and prs[0].get("headRefOid") == h:
             number, url = int(prs[0]["number"]), str(prs[0]["url"])
         else:
-            listed = ", ".join(f"#{p.get('number')}" for p in prs)
-            return self._outcome(c, "BLOCKED", "publish", f"publish: another open PR on {b}: {listed}")
+            return self._outcome(c, "BLOCKED", "publish", self._pr_conflict(b, h, prs))
         self._record(c, "publish", attempt=rolled.attempt, base=rolled.base, head=h, detail={"pr": url})
         self._close_superseded(c, number, url)
         return number, url, pushed_at
+
+    def _pr_conflict(self, b: str, h: str, prs: Sequence[Mapping]) -> str:
+        """Why the open PRs on B cannot be reused: only PRs not opened by the fleet are "another" PR."""
+        others = [p for p in prs if not self._ours(p)]
+        if others:
+            def who(p: Mapping) -> str:
+                if p.get("isCrossRepository") is not False:
+                    return "from a fork"
+                return f"by {(p.get('author') or {}).get('login')}"
+            return f"publish: another open PR on {b}: " + ", ".join(f"#{p.get('number')} ({who(p)})" for p in others)
+        numbers = ", ".join(f"#{p.get('number')}" for p in prs)
+        if len(prs) > 1:
+            return f"publish: the fleet has {len(prs)} open PRs on {b}: {numbers}"
+        at = str(prs[0].get("headRefOid") or "")
+        return f"publish: the fleet's open PR {numbers} on {b} is at {at[:12]}, not the gated head {h[:12]}"
 
     def _ours(self, pr: Mapping) -> bool:
         author = pr.get("author") or {}
@@ -508,6 +522,10 @@ class Lander:
             return self._outcome(c, "BLOCKED", "approval", f"not gated: {rolled.step}: {rolled.reason}")
         if not self.approval.covers(c.short, rolled.head, self.t):
             return self._outcome(c, "BLOCKED", "approval", "not in approval")
+        # merged outside the fleet (by hand on GitHub) after the plan: verify it, never push or open a PR again
+        merged = self._merged_fleet_pr(c, rolled.head)
+        if merged is not None:
+            return self._finish(c, merged) if merged.state == "LANDED" else merged
         pub = self.publish(c, rolled)
         if isinstance(pub, Outcome):
             return pub
@@ -547,12 +565,22 @@ class Lander:
 
         LANDED, FAILED (the merge or the verify misses) or BLOCKED (no merged fleet PR at a gated head).
         """
+        found = self._merged_fleet_pr(consumer)
+        if found is not None:
+            return found
+        return self._outcome(consumer, "BLOCKED", "verify",
+                             f"verify: no merged fleet PR on {self.branch} at a gated head")
+
+    def _merged_fleet_pr(self, consumer: Consumer, head: str | None = None) -> Outcome | None:
+        """merged_verified's verdict, or None when no fleet PR (at `head`, when given) MERGED at a gated H."""
         ctx, c = self.ctx, consumer
         records, bad = ctx.ledger.records()
         for pr in ctx.gh.pr_list(c.slug, head=self.branch, base=c.default_branch, state="merged"):
             if not self._ours(pr):
                 continue
             h = str(pr.get("headRefOid") or "")
+            if head is not None and h != head:
+                continue
             attempt, _ = gated_attempt(records, bad, c.short, h)
             if attempt is None:
                 continue
@@ -568,7 +596,7 @@ class Lander:
             base = next((r.base for r in reversed(records) if r.attempt == attempt and r.step == "G8"), None)
             rolled = Rolled(c.short, "GATED", "gates", "", base, h, attempt, "", {}, None, None)
             return dataclasses.replace(self.verify(c, rolled, merge_sha), pr_url=str(pr.get("url")))
-        return self._outcome(c, "BLOCKED", "verify", f"verify: no merged fleet PR on {self.branch} at a gated head")
+        return None
 
     def reverify_current(self, consumer: Consumer, *, canary: bool) -> Outcome:
         """A consumer CURRENT at T with a ledger attempt for T: its fleet PR merged at a gated H, re-verified live."""

@@ -239,6 +239,10 @@ class FakeGh:
         if bare is not None:
             got = self._git(bare, "rev-parse", f"refs/heads/{head}", env=env)
             oid = got.text.strip() if got.rc == 0 else None
+            if oid is not None and self._git(bare, "merge-base", "--is-ancestor", oid, f"refs/heads/{base}",
+                                             env=env).rc == 0:   # GitHub refuses a PR with nothing to merge
+                return Result(argv, 1, b"", f"pull request create failed: GraphQL: No commits between {base} "
+                                            f"and {head} (createPullRequest)\n".encode(), False)
         number = max((p["number"] for p in self.prs.get(slug, [])), default=0) + 1
         url = f"https://github.com/{slug}/pull/{number}"
         self.prs.setdefault(slug, []).append({

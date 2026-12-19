@@ -512,6 +512,23 @@ def test_existing_pr_at_h_is_reused_other_open_pr_blocks(land_env):
     assert land_env.lander.publish(land_env.alpha, land_env.rolled).state == "BLOCKED"
 
 
+def test_the_fleets_own_pr_at_another_head_is_not_called_another_pr(land_env):
+    """Our single open PR on B whose head is not H (e.g. read before GitHub caught up with a --rebuild push)."""
+    land_env.lander.publish(land_env.alpha, land_env.rolled)
+    old = "e" * 40
+    land_env.fake.prs[SLUG] = [dict(_pr(1, land_env.branch), headRefOid=old)]
+    out = land_env.lander.publish(land_env.alpha, land_env.rolled)
+    assert (out.state, out.step) == ("BLOCKED", "publish")
+    assert "another" not in out.reason
+    assert out.reason == (f"publish: the fleet's open PR #1 on {land_env.branch} is at {old[:12]}, "
+                          f"not the gated head {land_env.rolled.head[:12]}")
+    land_env.fake.prs[SLUG] = [_pr(1, land_env.branch), _pr(2, land_env.branch, cross=True),
+                               _pr(3, land_env.branch, login="someone")]
+    out = land_env.lander.publish(land_env.alpha, land_env.rolled)
+    assert out.reason == (f"publish: another open PR on {land_env.branch}: #2 (from a fork), "
+                          f"#3 (by someone)")
+
+
 @pytest.mark.parametrize("remote,flag,landed", [("recorded", True, True), ("recorded", False, False),
                                                 ("foreign", True, False)])
 def test_rebuild_lease_only_on_recorded_head(land_env, remote, flag, landed):
@@ -608,6 +625,31 @@ def test_reverify_current_reads_the_merged_fleet_pr(land_env):
     assert (failed.state, failed.step) == ("FAILED", "push-run")
     _seed_push_run(land_env, out.merge_sha)
     assert land_env.lander.reverify_current(land_env.alpha, canary=True).state == "LANDED"
+
+
+def _hand_merge(env, number, *, delete_branch):
+    """The operator merges the fleet PR on GitHub, outside the fleet (optionally with branch auto-delete)."""
+    argv = ("gh", "pr", "merge", str(number), "--repo", SLUG, "--merge", "--match-head-commit", env.rolled.head)
+    assert env.fake._pr_merge(argv, SLUG, env.ctx.git.env).rc == 0
+    if delete_branch:
+        _git(env.bare, "branch", "-D", env.branch)
+    return sha_of(env.bare, "main")
+
+
+@pytest.mark.parametrize("delete_branch", [False, True])
+def test_a_fleet_pr_merged_by_hand_lands_without_a_new_pr(land_env, delete_branch):
+    """2026-12-18 v4.5.0: the canary's PR was merged on GitHub; land then failed on 'No commits between'."""
+    number, url, _ = land_env.lander.publish(land_env.alpha, land_env.rolled)
+    merge = _hand_merge(land_env, number, delete_branch=delete_branch)
+    before = len(land_env.calls)
+    out = land_env.lander.land_consumer(land_env.alpha, land_env.rolled)
+    assert (out.state, out.step, out.merge_sha, out.pr_url) == ("LANDED", "verify", merge, url)
+    new = [a for a, _, _ in land_env.calls[before:]]
+    assert not [a for a in new if a[:3] in (("gh", "pr", "create"), ("gh", "pr", "merge"))]
+    publish = f"{land_env.rolled.head}:refs/heads/{land_env.branch}"   # cleanup's remote delete is not a publish
+    assert not [a for a in new if a[:1] == ("git",) and "push" in a and publish in a]
+    assert [r.detail["verdict"] for r in land_env.records("verify")] == ["pass"]
+    assert not out.cleanup_kept and not land_env.wt.exists()
 
 
 def test_reverify_current_without_a_merged_pr_blocks(land_env):
