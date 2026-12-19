@@ -16,15 +16,16 @@ from agent_ratchet.git_guard_io import git_cat_bytes, list_snapshot_files
 CODE = "PHPMD.UnusedFormalParameter"
 _METHOD = re.compile(r"(?:before|after|around)[A-Z]")
 _REGISTERS_MODULE = re.compile(rb"""ComponentRegistrar::MODULE\b|['"]module['"]""")
-_AREAS =frozenset({"global", "frontend", "adminhtml", "webapi_rest", "webapi_soap", "graphql", "crontab"})
+_COMMENT = re.compile(rb"/\*.*?\*/|(?://|#)[^\n]*", re.DOTALL)  # over-stripping only exempts less (fail closed)
+_AREAS = frozenset({"global", "frontend", "adminhtml", "webapi_rest", "webapi_soap", "graphql", "crontab"})
 
 
 def is_candidate(symbol: str, tool: str, codes: tuple[str, ...]) -> bool:
-    """The suppression is phpmd, exactly `CODE`, on a method named like a plugin method (no `di.xml` is read)."""
+    """The suppression is phpmd, exactly `CODE`, on a named class's method named like a plugin method (no `di.xml` is read)."""
     if tool != "phpmd" or codes != (CODE,):
         return False
-    _, sep, method = symbol.partition("::")
-    return bool(sep) and _METHOD.match(method) is not None
+    cls, sep, method = symbol.partition("::")
+    return bool(sep) and "class@anonymous" not in cls and _METHOD.match(method) is not None
 
 
 def plugin_types(target_prefix: str, php_paths: Sequence[str], cwd: str | None = None) -> frozenset[str]:
@@ -45,7 +46,7 @@ def plugin_types(target_prefix: str, php_paths: Sequence[str], cwd: str | None =
             parts = root.split("/")
             nested = any(f"{'/'.join(parts[:i])}/registration.php" in listed for i in range(1, len(parts)))
             blob = None if nested or f"{root}/registration.php" not in listed else cat(f"{root}/registration.php")
-            modules[root] = blob is not None and _REGISTERS_MODULE.search(blob) is not None
+            modules[root] = blob is not None and _REGISTERS_MODULE.search(_COMMENT.sub(b" ", blob)) is not None
         return modules[root]
 
     for path in files:
@@ -60,7 +61,7 @@ def plugin_types(target_prefix: str, php_paths: Sequence[str], cwd: str | None =
             continue
         for fact in analyze_di(blob, path, *location).facts:
             if fact.kind == PLUGIN and fact.payload["type"]:
-                found.add(fact.payload["type"])
+                found.add(fact.payload["type"].strip().removeprefix("\\"))
     return frozenset(found)
 
 
