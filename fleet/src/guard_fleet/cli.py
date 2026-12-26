@@ -50,6 +50,7 @@ def _parser() -> argparse.ArgumentParser:
     cleanup.add_argument("--remote", action="store_true")
     selfpin = sub.add_parser("self-pin", help="pin the launcher to a release")
     selfpin.add_argument("tag")
+    selfpin.add_argument("--no-local-pins", action="store_true", help="update self.lock only")
     venvs = sub.add_parser("venvs", help="report (or --refresh) the consumers' virtualenvs")
     venvs.add_argument("--refresh", action="store_true")
     venvs.add_argument("--only", nargs="+", default=[], metavar="S")
@@ -105,7 +106,7 @@ def _dispatch(deps: Deps, args: argparse.Namespace, *, lock_update: bool, runnin
     if cmd == "cleanup":
         return int(run_cleanup(deps, cfg, args.tag, remote=args.remote))
     if cmd == "self-pin":
-        return int(run_self_pin(deps, git, args.tag))
+        return int(run_self_pin(deps, git, args.tag, cfg, include_local_pins=not args.no_local_pins))
     return int(run_venvs(deps, cfg, refresh=args.refresh, only=tuple(args.only)))
 
 
