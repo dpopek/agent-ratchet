@@ -13,13 +13,20 @@ from .exits import UsageError
 
 SHORT_RE = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
 SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+TOML_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\Z")
+EXTRAS_RE = re.compile(r"^(?:|[a-z]+(?:,[a-z]+)*)\Z")
 PIN_KINDS = ("req", "pyproject", "none")
+LOCAL_PIN_KINDS = ("toml_sha", "venv_receipt")
 CI_MODES = ("if-run", "required")
 SURFACES = frozenset({"php", "magento"})
-TOP_KEYS = frozenset({"worktree_root", "consumer"})
+TOP_KEYS = frozenset({"worktree_root", "consumer", "local_pin"})
 REQUIRED_KEYS = ("short", "dir", "slug", "default_branch", "pin_kind", "ring")
 OPTIONAL_KEYS = ("pin_file", "ci", "ci_wait_min", "deploy_workflows", "quiet_before_merge",
                  "commit_env", "node_modules", "hook_needs", "venvs", "surfaces", "confirm_note")
+LOCAL_PIN_REQUIRED_KEYS = ("short", "path", "pin_kind")
+LOCAL_PIN_KEYS = frozenset({
+    "short", "path", "pin_kind", "optional", "toml_table", "toml_key", "venv", "extras", "python",
+})
 
 
 class ConfigError(UsageError):
@@ -48,9 +55,23 @@ class Consumer:
 
 
 @dataclass(frozen=True)
+class LocalPin:
+    short: str
+    path: Path
+    pin_kind: Literal["toml_sha", "venv_receipt"]
+    optional: bool = False
+    toml_table: str | None = None
+    toml_key: str | None = None
+    venv: Path | None = None
+    extras: str = ""
+    python: str = "3.11"
+
+
+@dataclass(frozen=True)
 class FleetConfig:
     worktree_root: Path
     consumers: tuple[Consumer, ...]
+    local_pins: tuple[LocalPin, ...] = ()
 
     def ring_order(self, ring: int) -> tuple[Consumer, ...]:
         members = [c for c in self.consumers if c.ring == ring]
@@ -174,6 +195,84 @@ def _consumer(raw: dict, index: int, home: Path) -> Consumer:
         venvs=venvs, surfaces=frozenset(surfaces), confirm_note=_str(who, raw, "confirm_note", ""))
 
 
+def _forbid_keys(who: str, raw: Mapping[str, Any], pin_kind: str, keys: tuple[str, ...]) -> None:
+    for key in keys:
+        if key in raw:
+            raise _fail(who, f"{key} is not allowed with pin_kind {pin_kind!r}")
+
+
+def _toml_ident(who: str, raw: Mapping[str, Any], key: str) -> str:
+    if key not in raw:
+        raise _fail(who, f"missing key {key!r}")
+    value = _str(who, raw, key)
+    if not TOML_IDENT_RE.match(value):
+        raise _fail(who, f"{key} {value!r} does not match {TOML_IDENT_RE.pattern}")
+    return value
+
+
+def _local_pin_toml(who: str, raw: Mapping[str, Any]) -> tuple[str, str]:
+    _forbid_keys(who, raw, "toml_sha", ("venv", "extras", "python"))
+    return _toml_ident(who, raw, "toml_table"), _toml_ident(who, raw, "toml_key")
+
+
+def _local_pin_venv(who: str, raw: Mapping[str, Any], home: Path) -> tuple[Path, str, str]:
+    _forbid_keys(who, raw, "venv_receipt", ("toml_table", "toml_key"))
+    if "venv" not in raw:
+        raise _fail(who, "missing key 'venv'")
+    venv = _absolute(who, "venv", expand(_str(who, raw, "venv"), dir=None, home=home))
+    extras = _str(who, raw, "extras", "")
+    if not EXTRAS_RE.match(extras):
+        raise _fail(who, f"extras {extras!r} does not match {EXTRAS_RE.pattern}")
+    python = _str(who, raw, "python", "3.11")
+    if not python or any(not ch.isprintable() or ch.isspace() for ch in python):
+        raise _fail(who, f"python {python!r} must be a non-empty version without whitespace or control characters")
+    return venv, extras, python
+
+
+def _local_pin(raw: dict[str, Any], index: int, home: Path) -> LocalPin:
+    short_raw = raw.get("short")
+    who = short_raw if isinstance(short_raw, str) and short_raw else f"local_pin #{index + 1}"
+    for key in raw:
+        if key not in LOCAL_PIN_KEYS:
+            raise _fail(who, f"unknown key {key!r}")
+    for key in LOCAL_PIN_REQUIRED_KEYS:
+        if key not in raw:
+            raise _fail(who, f"missing key {key!r}")
+    short = _str(who, raw, "short")
+    if not SHORT_RE.match(short):
+        raise _fail(who, f"short {short!r} does not match {SHORT_RE.pattern}")
+    if short == "self":
+        raise _fail(who, "short 'self' is reserved")
+    path = _absolute(who, "path", expand(_str(who, raw, "path"), dir=None, home=home))
+    optional = raw.get("optional", False)
+    if not isinstance(optional, bool):
+        raise _fail(who, f"optional {optional!r} must be a boolean")
+    pin_kind = _str(who, raw, "pin_kind")
+    if pin_kind not in LOCAL_PIN_KINDS:
+        raise _fail(who, f"pin_kind {pin_kind!r} not in {LOCAL_PIN_KINDS}")
+    if pin_kind == "toml_sha":
+        toml_table, toml_key = _local_pin_toml(who, raw)
+        return LocalPin(short=short, path=path, pin_kind="toml_sha", optional=optional,
+                        toml_table=toml_table, toml_key=toml_key)
+    venv, extras, python = _local_pin_venv(who, raw, home)
+    return LocalPin(short=short, path=path, pin_kind="venv_receipt", optional=optional,
+                    venv=venv, extras=extras, python=python)
+
+
+def _load_local_pins(data: Mapping[str, Any], home: Path, seen: set[str]) -> tuple[LocalPin, ...]:
+    entries = data.get("local_pin", [])
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise ConfigError("local_pin must be an array of tables")
+    pins: list[LocalPin] = []
+    for index, raw in enumerate(entries):
+        pin = _local_pin(raw, index, home)
+        if pin.short in seen:
+            raise ConfigError(f"duplicate short {pin.short!r}")
+        seen.add(pin.short)
+        pins.append(pin)
+    return tuple(pins)
+
+
 def load_config(path: Path, *, home: Path) -> FleetConfig:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -201,4 +300,5 @@ def load_config(path: Path, *, home: Path) -> FleetConfig:
             raise ConfigError(f"duplicate short {consumer.short!r}")
         seen.add(consumer.short)
         consumers.append(consumer)
-    return FleetConfig(worktree_root=root, consumers=tuple(consumers))
+    local_pins = _load_local_pins(data, home, seen)
+    return FleetConfig(worktree_root=root, consumers=tuple(consumers), local_pins=local_pins)

@@ -182,6 +182,7 @@ def _analyze(parsed: ParsedPhp, path: str, oid: str | None) -> Analysis:
             "skips": t.skips,
             "incompletes": t.incompletes,
             "data_providers": list(t.data_providers),
+            "provider_cases": t.provider_cases,
             "abstract": t.abstract,
             "body_norm_hash": t.body_hash,  # in the payload hash, so removed/added tests pair only on the same body
         }

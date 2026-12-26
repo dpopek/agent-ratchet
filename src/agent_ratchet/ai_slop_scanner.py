@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from agent_ratchet import external_config
 from agent_ratchet.git_guard_io import (
@@ -116,18 +119,48 @@ def _scan_worktree_files(targets: list[Path], cwd: str | None = None) -> list[Sl
     return all_violations
 
 
-def _report_violations(all_violations: list[SlopViolation]) -> int:
-    analysis_errors = [v for v in all_violations if v.category in ("syntax_error", "guard_analysis_error", "php_parse_degraded", "magento_xml_degraded")]
+ANALYSIS_ERROR_CATEGORIES = frozenset({"syntax_error", "guard_analysis_error", "php_parse_degraded", "magento_xml_degraded"})
+
+
+def format_violations_json(violations: Sequence[SlopViolation], exit_code: int) -> str:
+    """Serialize scan violations and exit code as a single versioned JSON object."""
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "exit_code": exit_code,
+            "violations": [
+                {
+                    "file": v.file,
+                    "line": v.line,
+                    "category": v.category,
+                    "message": v.message,
+                    "snippet": v.snippet,
+                }
+                for v in violations
+            ],
+        },
+        sort_keys=True,
+    )
+
+
+def _report_violations(all_violations: list[SlopViolation], output_format: str = "text") -> int:
+    analysis_errors = [v for v in all_violations if v.category in ANALYSIS_ERROR_CATEGORIES]
     if analysis_errors:
-        print(f"\n❌ Guard Analysis Error ({len(analysis_errors)}):", file=sys.stderr)
-        for v in analysis_errors:
-            print(f"  {v.file}:{v.line} -> [{v.category}] {v.message}", file=sys.stderr)
+        if output_format == "json":
+            print(format_violations_json(analysis_errors, 2))
+        else:
+            print(f"\n❌ Guard Analysis Error ({len(analysis_errors)}):", file=sys.stderr)
+            for v in analysis_errors:
+                print(f"  {v.file}:{v.line} -> [{v.category}] {v.message}", file=sys.stderr)
         return 2
 
-    print(f"\n❌ AI Slop / Anti-Shortcutting Violations Detected ({len(all_violations)}):", file=sys.stderr)
-    for v in all_violations:
-        print(f"  {v.file}:{v.line} -> [{v.category}] {v.message}", file=sys.stderr)
-        print(f"    Snippet: {v.snippet}", file=sys.stderr)
+    if output_format == "json":
+        print(format_violations_json(all_violations, 1))
+    else:
+        print(f"\n❌ AI Slop / Anti-Shortcutting Violations Detected ({len(all_violations)}):", file=sys.stderr)
+        for v in all_violations:
+            print(f"  {v.file}:{v.line} -> [{v.category}] {v.message}", file=sys.stderr)
+            print(f"    Snippet: {v.snippet}", file=sys.stderr)
     return 1
 
 
@@ -145,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commit-range", default=None, help="Commit range <base>..<head> for per-commit + aggregate scan")
     parser.add_argument("--test-fixtures", action="store_true", help="Run self-test against fixtures")
     parser.add_argument("--config-file", default=None, help="External guard config outside the repository (env AGENT_RATCHET_CONFIG)")
+    parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
     parser.add_argument("files", nargs="*", help="Specific files or folders to scan")
     args = parser.parse_args(argv)
     with git_batch_session():
@@ -163,43 +197,75 @@ def _emit_shadow_report(violations: Sequence[SlopViolation]) -> None:
         print(f"agent-ratchet shadow: failed ({type(exc).__name__})", file=sys.stderr)
 
 
-def _run_scan(args: argparse.Namespace) -> int:
-    if args.test_fixtures:
-        return 0 if run_fixtures_self_test() else 1
+def _exit_analysis_error(output_format: str, message: str, exit_code: int) -> int:
+    if output_format == "json":
+        print(format_violations_json([SlopViolation("", 0, "guard_analysis_error", message, "")], exit_code))
+    return exit_code
+
+
+def _call_precheck(fn: Callable[[], int | None], output_format: str, fallback: str) -> int | None:
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        rc = fn()
+    err_text = buf.getvalue()
+    if err_text:
+        sys.stderr.write(err_text)
+    if rc is None:
+        return None
+    return _exit_analysis_error(output_format, err_text.strip() or fallback, rc)
+
+
+def _run_prechecks(args: argparse.Namespace, output_format: str) -> int | None:
     refs = [args.diff_base, args.head_ref] if args.diff_base else []
-    config_rc = external_config.activate_cli(args.config_file, refs=refs, ranges=[args.commit_range] if args.commit_range else [])
-    if config_rc is not None:
-        return config_rc
-    lock_rc = check_staged_lock() if args.staged_only else None
-    if lock_rc is not None:
-        return lock_rc
+    ranges = [args.commit_range] if args.commit_range else []
+    rc = _call_precheck(
+        lambda: external_config.activate_cli(args.config_file, refs=refs, ranges=ranges),
+        output_format,
+        "external config activation failed",
+    )
+    if rc is not None or not args.staged_only:
+        return rc
+    return _call_precheck(check_staged_lock, output_format, "staged guard.lock check failed")
 
-    try:
-        if args.commit_range:
-            all_violations = _evaluate_commit_range(args.commit_range)
-        elif args.diff_base:
-            base_sha = verify_commit_ref(args.diff_base)
-            head_sha = verify_commit_ref(args.head_ref)
-            all_violations = _evaluate_transition(base_sha, head_sha)
-        elif args.staged_only:
-            all_violations = _evaluate_transition("HEAD", None)
-        else:
-            print(FILE_SCAN_SCOPE_NOTE, file=sys.stderr)
-            targets = _resolve_scan_targets(args)
-            all_violations = _scan_worktree_files(targets)
-    except GuardAnalysisError as exc:
-        print(f"ERROR: [guard_analysis_error] {exc}", file=sys.stderr)
-        return 2
 
-    _emit_shadow_report(all_violations)
-    if all_violations:
-        return _report_violations(all_violations)
+def _collect_scan_violations(args: argparse.Namespace) -> list[SlopViolation]:
+    if args.commit_range:
+        return _evaluate_commit_range(args.commit_range)
+    if args.diff_base:
+        return _evaluate_transition(verify_commit_ref(args.diff_base), verify_commit_ref(args.head_ref))
+    if args.staged_only:
+        return _evaluate_transition("HEAD", None)
+    print(FILE_SCAN_SCOPE_NOTE, file=sys.stderr)
+    return _scan_worktree_files(_resolve_scan_targets(args))
 
-    if args.staged_only or args.commit_range or args.diff_base:
+
+def _report_clean(args: argparse.Namespace, output_format: str) -> int:
+    if output_format == "json":
+        print(format_violations_json([], 0))
+    elif args.staged_only or args.commit_range or args.diff_base:
         print("✅ Git snapshot clean of AI slop, AST regressions, shortcut escapes, and test tampering.")
     else:
         print("✅ Scanned files — zero slop violations detected.")
     return 0
+
+
+def _run_scan(args: argparse.Namespace) -> int:
+    if args.test_fixtures:
+        return 0 if run_fixtures_self_test() else 1
+    output_format = args.format
+    precheck_rc = _run_prechecks(args, output_format)
+    if precheck_rc is not None:
+        return precheck_rc
+    try:
+        all_violations = _collect_scan_violations(args)
+    except GuardAnalysisError as exc:
+        print(f"ERROR: [guard_analysis_error] {exc}", file=sys.stderr)
+        return _exit_analysis_error(output_format, str(exc), 2)
+
+    _emit_shadow_report(all_violations)
+    if all_violations:
+        return _report_violations(all_violations, output_format)
+    return _report_clean(args, output_format)
 
 
 if __name__ == "__main__":
