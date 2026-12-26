@@ -13,8 +13,8 @@ from .exits import UsageError
 
 SHORT_RE = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
 SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-TOML_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-EXTRAS_RE = re.compile(r"^$|^[a-z]+(?:,[a-z]+)*$")
+TOML_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\Z")
+EXTRAS_RE = re.compile(r"^(?:|[a-z]+(?:,[a-z]+)*)\Z")
 PIN_KINDS = ("req", "pyproject", "none")
 LOCAL_PIN_KINDS = ("toml_sha", "venv_receipt")
 CI_MODES = ("if-run", "required")
