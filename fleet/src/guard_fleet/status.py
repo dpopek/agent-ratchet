@@ -11,6 +11,7 @@ from .config import Consumer, FleetConfig
 from .deps import Deps
 from .gh import Gh, GhError
 from .git import Git, GitError, ls_remote, rev_parse
+from .localpins import LocalPinStatus, inspect_local_pins
 from .lockfile import LockParseError, parse_lock
 from .locks import RunLock
 from .mirror import mirror_readonly, refresh_mirror
@@ -45,6 +46,7 @@ class StatusReport:
     latest: Target
     mirror_note: str | None
     self_pin: str | None   # the tag self.lock pins ("malformed", or a short sha when untagged); None when absent
+    local_pins: tuple[LocalPinStatus, ...] = ()
 
 
 def _relation(row: PlanRow) -> Literal["CURRENT", "BEHIND", "EXPOSED-BEHIND", "BLOCKED"]:
@@ -158,16 +160,15 @@ def _consumer_row(deps: Deps, cfg: FleetConfig, planner: Planner, consumer: Cons
         prs, leftovers, stale, venvs, "; ".join(notes), plan.provisional)
 
 
-def _self_pin(deps: Deps, git: Git, mirror: Path) -> str | None:
+def _self_lock_state(deps: Deps) -> tuple[str | None, bool]:
     try:
         raw = deps.dirs.self_lock.read_bytes()
     except OSError:
-        return None
+        return None, False
     try:
-        sha = parse_lock(raw).sha
+        return parse_lock(raw).sha, False
     except LockParseError:
-        return "malformed"
-    return release_tag_for(git, mirror, sha) or sha[:12]
+        return None, True
 
 
 def collect_status(deps: Deps, cfg: FleetConfig) -> StatusReport:
@@ -183,10 +184,15 @@ def collect_status(deps: Deps, cfg: FleetConfig) -> StatusReport:
         latest = newest_v4_tag(git, mirror)
         planner = Planner(deps, git, gh, mirror, lock_free=lock_free)
         rows = tuple(_consumer_row(deps, cfg, planner, c, latest, git.env) for c in cfg.consumers)
-        self_pin = _self_pin(deps, git, mirror)
+        self_sha, self_malformed = _self_lock_state(deps)
+        self_pin = ("malformed" if self_malformed
+                    else (release_tag_for(git, mirror, self_sha) or self_sha[:12]) if self_sha is not None
+                    else None)
+        reference_sha = self_sha if self_sha is not None else (latest.sha if latest is not None else None)
+        local_pins = inspect_local_pins(deps, git, mirror, cfg.local_pins, reference_sha=reference_sha)
     finally:
         lock.release()
-    return StatusReport(rows, latest, note, self_pin)
+    return StatusReport(rows, latest, note, self_pin, local_pins)
 
 
 def render_status(report: StatusReport) -> str:
@@ -203,6 +209,13 @@ def render_status(report: StatusReport) -> str:
         for label, items in (("open fleet PR", r.open_fleet_prs), ("leftover", r.leftovers),
                              ("stale lock", r.stale_locks), ("", r.venv_lines)):
             lines += [f"  {label + ': ' if label else ''}{item}" for item in items]
+    if report.local_pins:
+        lines.append("")
+        lines.append("local pins:")
+        for p in report.local_pins:
+            pin_ref = p.recorded_tag or (p.recorded_sha[:12] if p.recorded_sha is not None else "-")
+            note = f"  ({p.note})" if p.note else ""
+            lines.append(f"  {p.short}  {p.pin_kind}  {pin_ref}  {p.relation}{note}")
     return "\n".join(lines) + "\n"
 
 
