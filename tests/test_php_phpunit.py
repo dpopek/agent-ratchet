@@ -133,3 +133,392 @@ def test_non_test_class_ignored() -> None:
 def test_line_is_one_based_method_line() -> None:
     (t,) = _tests(_cls("    public function testA(): void {}"))
     assert t.line == 7
+
+
+def test_provider_cases_counts_return_arrays_and_top_level_yields() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function threeCases(): array {
+        return [
+            'first' => [1, 2],
+            [2, 4],
+            [3, 6],
+        ];
+    }
+
+    public static function gen(): iterable {
+        yield [1];
+        yield 'second' => [2];
+        yield [3];
+        (yield [4]);
+    }
+
+    /**
+     * @dataProvider threeCases
+     */
+    public function testWithArrayProvider(int $a, int $b): void {
+        $this->assertSame($b, $a * 2);
+    }
+
+    #[DataProvider('gen')]
+    public function testWithYieldProvider(int $a): void {
+        $this->assertGreaterThan(0, $a);
+    }
+
+    /**
+     * @dataProvider threeCases
+     * @dataProvider gen
+     */
+    public function testWithMultipleProviders(int $a): void {
+        $this->assertNotNull($a);
+    }
+
+    public function testWithoutProvider(): void {
+        $this->assertTrue(true);
+    }"""
+    arr_t, yield_t, multi_t, plain_t = _tests(_cls(body, head))
+    assert arr_t.provider_cases == 3
+    assert yield_t.provider_cases == 4
+    assert multi_t.provider_cases == 7
+    assert plain_t.provider_cases == 1
+
+
+def test_loop_variable_and_external_providers_fallback_to_one_case() -> None:
+    require_php()
+    from agent_ratchet.php.compare import compare_php_entry
+
+    head = "use PHPUnit\\Framework\\Attributes\\{DataProvider, DataProviderExternal};"
+    body = """
+    public static function loopGen(): iterable {
+        $xs = [1, 2, 3];
+        foreach ($xs as $x) {
+            yield [$x];
+        }
+    }
+
+    public static function varCases(): array {
+        $items = [[1], [2], [3]];
+        return $items;
+    }
+
+    #[DataProvider('loopGen')]
+    public function testLoop(int $x): void {
+        $this->assertGreaterThan(0, $x);
+    }
+
+    #[DataProvider('varCases')]
+    public function testVar(int $x): void {
+        $this->assertGreaterThan(0, $x);
+    }
+
+    #[DataProviderExternal(Ext::class, 'p')]
+    public function testExt(int $x): void {
+        $this->assertGreaterThan(0, $x);
+    }
+
+    #[DataProvider('missingLocal')]
+    public function testMissing(int $x): void {
+        $this->assertGreaterThan(0, $x);
+    }"""
+    loop_t, var_t, ext_t, missing_t = _tests(_cls(body, head))
+    assert (loop_t.provider_cases, var_t.provider_cases, ext_t.provider_cases, missing_t.provider_cases) == (1, 1, 1, 1)
+
+    path = "app/code/V/M/Test/Unit/FooTest.php"
+    base = _cls(
+        """
+    public function testA(): void { $this->assertSame(1, 1); }
+    public function testB(): void { $this->assertSame(2, 2); }""",
+        head,
+    )
+    target = _cls(
+        """
+    public static function loopGen(): iterable {
+        foreach ([1, 2] as $x) { yield [$x]; }
+    }
+    #[DataProvider('loopGen')]
+    public function testConsolidated(int $x): void { $this->assertSame($x, $x); }""",
+        head,
+    )
+    found = compare_php_entry(base.encode(), target.encode(), path, path, ())
+    assert [v.category for v in found] == ["php_test_removed", "php_test_removed"]
+
+
+def test_branching_and_spread_providers_use_conservative_minimum() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function branched(bool $a = false): array {
+        if ($a) {
+            return [[1], [2], [3]];
+        }
+        return [[1], [2]];
+    }
+
+    public static function spread(): array {
+        $a = [[0]];
+        return [...$a, [1], [2]];
+    }
+
+    public static function mixedReturn(bool $a = false): array {
+        if ($a) {
+            return [[1], [2], [3]];
+        }
+        return self::dynamicCases();
+    }
+
+    public static function emptyReturn(): array {
+        return [];
+    }
+
+    #[DataProvider('branched')]
+    public function testBranched(int $x): void { $this->assertTrue($x > 0); }
+
+    #[DataProvider('spread')]
+    public function testSpread(int $x): void { $this->assertTrue($x >= 0); }
+
+    #[DataProvider('mixedReturn')]
+    public function testMixed(int $x): void { $this->assertTrue($x > 0); }
+
+    #[DataProvider('emptyReturn')]
+    public function testEmpty(int $x): void { $this->assertTrue($x > 0); }"""
+    branched_t, spread_t, mixed_t, empty_t = _tests(_cls(body, head))
+    assert branched_t.provider_cases == 2
+    assert spread_t.provider_cases == 1
+    assert mixed_t.provider_cases == 1
+    assert empty_t.provider_cases == 1
+
+
+def test_provider_cases_bare_return_yield_from_and_nested_scopes() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function earlyBareReturn(bool $cond = false): iterable {
+        if ($cond) {
+            return;
+        }
+        yield [1];
+        yield [2];
+        yield [3];
+    }
+
+    public static function yieldFromMixed(): iterable {
+        yield [1];
+        yield from self::otherGen();
+        yield [2];
+    }
+
+    public static function closureInsideArrayProvider(): array {
+        $fn = function () { return $dynamic; };
+        $arrow = fn() => [1];
+        return [
+            [$fn],
+            [$arrow],
+            [null],
+        ];
+    }
+
+    public function helperWithAnonymousClass(): object {
+        return new class {
+            public static function anonProv(): array {
+                return [[1], [2], [3], [4]];
+            }
+        };
+    }
+
+    public static function CaseInsensitiveProv(): array {
+        return [[1], [2], [3]];
+    }
+
+    #[DataProvider('earlyBareReturn')]
+    public function testEarlyBareReturn(int $x): void { $this->assertTrue($x > 0); }
+
+    #[DataProvider('yieldFromMixed')]
+    public function testYieldFromMixed(int $x): void { $this->assertTrue($x > 0); }
+
+    #[DataProvider('closureInsideArrayProvider')]
+    public function testClosureInside($x): void { $this->assertTrue(true); }
+
+    #[DataProvider('anonProv')]
+    public function testAnonClassNotResolved($x): void { $this->assertTrue(true); }
+
+    /**
+     * @dataProvider caseinsensitiveprov
+     */
+    #[DataProvider('caseinsensitiveprov')]
+    public function testCaseInsensitiveAndDualAnnotated(int $x): void { $this->assertTrue($x > 0); }"""
+    early_t, yfrom_t, closure_t, anon_t, ci_t = _tests(_cls(body, head))
+    assert early_t.provider_cases == 1
+    assert yfrom_t.provider_cases == 2
+    assert closure_t.provider_cases == 3
+    assert anon_t.provider_cases == 1
+    assert ci_t.provider_cases == 3
+
+
+def test_mixed_yield_and_return_generator_uses_conservative_bound() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function yieldThenReturn(): iterable {
+        yield [1];
+        return [[1], [2], [3]];
+    }
+
+    public static function deadYieldThenReturn(): iterable {
+        if (false) {
+            yield [1];
+        }
+        return [[1], [2], [3]];
+    }
+
+    public static function yieldFromThenReturn(): iterable {
+        if (false) {
+            yield from [[1]];
+        }
+        return [[1], [2], [3]];
+    }
+
+    #[DataProvider('yieldThenReturn')]
+    public function testYieldThenReturn(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('deadYieldThenReturn')]
+    public function testDeadYieldThenReturn(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('yieldFromThenReturn')]
+    public function testYieldFromThenReturn(int $x): void { $this->assertGreaterThan(0, $x); }"""
+    y_ret, dead_y_ret, yf_ret = _tests(_cls(body, head))
+    assert (y_ret.provider_cases, dead_y_ret.provider_cases, yf_ret.provider_cases) == (1, 1, 1)
+
+
+def test_return_array_key_collisions_coercion_and_dynamic_keys() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function distinctStringKeys(): array {
+        return [
+            'case_a' => [1],
+            "case_b" => [2],
+            'a\\'b' => [3],
+        ];
+    }
+
+    public static function distinctIntAndNonCanonicalNumericStrings(): array {
+        return [
+            0 => [1],
+            1 => [2],
+            -1 => [3],
+            '01' => [4],
+            '+1' => [5],
+            '-0' => [6],
+        ];
+    }
+
+    public static function duplicateStringKeys(): array {
+        return [
+            'k' => [1],
+            "k" => [2],
+            'k' => [3],
+        ];
+    }
+
+    public static function implicitAndExplicitZeroCollision(): array {
+        return [[1], 0 => [2]];
+    }
+
+    public static function intAndNumericStringCollision(): array {
+        return [1 => [1], '1' => [2]];
+    }
+
+    public static function negativeIntAndNumericStringCollision(): array {
+        return [-1 => [1], '-1' => [2]];
+    }
+
+    public static function dynamicVarKeys(): array {
+        $k = 'a';
+        $k2 = 'b';
+        return [$k => [1], $k2 => [2]];
+    }
+
+    public static function interpolatedAndBoolKeys(): array {
+        $y = '1';
+        return ["x$y" => [1], true => [2]];
+    }
+
+    #[DataProvider('distinctStringKeys')]
+    public function testDistinctStrings(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('distinctIntAndNonCanonicalNumericStrings')]
+    public function testDistinctInts(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('duplicateStringKeys')]
+    public function testDupStrings(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('implicitAndExplicitZeroCollision')]
+    public function testImplicitZero(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('intAndNumericStringCollision')]
+    public function testIntStrCollision(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('negativeIntAndNumericStringCollision')]
+    public function testNegIntStrCollision(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('dynamicVarKeys')]
+    public function testDynKeys(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('interpolatedAndBoolKeys')]
+    public function testInterpBoolKeys(int $x): void { $this->assertGreaterThan(0, $x); }"""
+    ds, di, dup_s, imp_z, int_s, neg_s, dyn_k, interp_k = _tests(_cls(body, head))
+    assert ds.provider_cases == 3
+    assert di.provider_cases == 6
+    assert dup_s.provider_cases == 1
+    assert imp_z.provider_cases == 1
+    assert int_s.provider_cases == 1
+    assert neg_s.provider_cases == 1
+    assert dyn_k.provider_cases == 1
+    assert interp_k.provider_cases == 1
+
+
+def test_stacked_empty_and_zero_yield_providers_do_not_pad_cases() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function emptyA(): array { return []; }
+    public static function emptyB(): array { return []; }
+    public static function loopOnly(): iterable {
+        foreach ([1, 2] as $x) { yield [$x]; }
+    }
+    public static function threeCases(): array {
+        return [[1], [2], [3]];
+    }
+
+    #[DataProvider('emptyA')]
+    #[DataProvider('threeCases')]
+    public function testEmptyPlusThree(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('emptyA')]
+    #[DataProvider('emptyB')]
+    public function testTwoEmpties(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('loopOnly')]
+    #[DataProvider('threeCases')]
+    public function testLoopPlusThree(int $x): void { $this->assertGreaterThan(0, $x); }"""
+    empty_three, two_empties, loop_three = _tests(_cls(body, head))
+    assert empty_three.provider_cases == 3
+    assert two_empties.provider_cases == 1
+    assert loop_three.provider_cases == 3
+
+
+def test_nested_syntax_errors_in_provider_array_and_yield_fallback_cleanly() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function brokenArray(): array {
+        return [[1], [2 + * 3]];
+    }
+
+    public static function brokenYield(): iterable {
+        yield [1];
+        yield [2 + * 3];
+    }
+
+    #[DataProvider('brokenArray')]
+    public function testBrokenArray(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('brokenYield')]
+    public function testBrokenYield(int $x): void { $this->assertGreaterThan(0, $x); }"""
+    arr_t, yield_t = _tests(_cls(body, head))
+    assert arr_t.provider_cases == 1
+    assert yield_t.provider_cases == 1

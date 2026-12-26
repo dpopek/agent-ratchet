@@ -69,6 +69,7 @@ def php_transition_violations(
         compare_php_analyses,
         compare_php_tests_across,
         php_test_delta,
+        php_test_provider_growth,
     )
     from agent_ratchet.php.extract import TEST
 
@@ -77,6 +78,7 @@ def php_transition_violations(
     found: list[SlopViolation] = []
     removed_all: list[Any] = []
     added_all: list[Any] = []
+    grown_all: list[tuple[Any, int]] = []
     moves = PointMoves()  # suppressions moved with their code to another file (4.3.1 F3)
     copies = {new for status, _old, new in entries if status.startswith("C")}  # a copy source keeps its facts
     for base_path, target_path, renamed in pair_entries(entries, cfg.get("php_paths", ())):
@@ -98,12 +100,12 @@ def php_transition_violations(
             _shadow_counts(target_path, target_an)
         if target_an is not None and target_an.decode_error:
             continue
-        removed, added = php_test_delta(
-            [f for f in (base_an.facts if base_an else ()) if f.kind == TEST],
-            [f for f in (target_an.facts if target_an else ()) if f.kind == TEST],
-        )
+        base_tests = [f for f in (base_an.facts if base_an else ()) if f.kind == TEST]
+        target_tests = [f for f in (target_an.facts if target_an else ()) if f.kind == TEST]
+        removed, added = php_test_delta(base_tests, target_tests)
         removed_all.extend(removed)
         added_all.extend(added)
-    found.extend(compare_php_tests_across(removed_all, added_all))
+        grown_all.extend(php_test_provider_growth(base_tests, target_tests))
+    found.extend(compare_php_tests_across(removed_all, added_all, grown_all))
     found.extend(moves.violations(exceptions, exempt))
     return sorted(found, key=_sort_key)

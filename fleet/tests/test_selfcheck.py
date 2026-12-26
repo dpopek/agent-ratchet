@@ -173,7 +173,7 @@ def test_self_pin_removes_temp_file_when_replace_fails(selfpin_env, monkeypatch)
     def boom(src, dst):
         raise OSError("replace failed")
 
-    monkeypatch.setattr("guard_fleet.selfpin.os.replace", boom)
+    monkeypatch.setattr("guard_fleet.localpins.os.replace", boom)
     with pytest.raises(OSError):
         run_self_pin(e.deps, e.git, "v4.1.0")
     assert list(e.lock.parent.iterdir()) == []
@@ -188,6 +188,6 @@ def test_self_pin_fsyncs_the_config_directory(selfpin_env, monkeypatch):
         synced.append(os.path.isdir(f"/dev/fd/{fd}"))
         real(fd)
 
-    monkeypatch.setattr("guard_fleet.selfpin.os.fsync", spy)
+    monkeypatch.setattr("guard_fleet.localpins.os.fsync", spy)
     run_self_pin(e.deps, e.git, "v4.1.0")
     assert synced == [False, True]  # the temp file, then the directory
