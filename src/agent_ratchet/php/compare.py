@@ -296,16 +296,118 @@ def _weakness(b: CanonicalFact, t: CanonicalFact) -> list[str]:
     return why
 
 
-def _unmatched_removed(removed: list[CanonicalFact], added: list[CanonicalFact]) -> list[CanonicalFact]:
-    """Removed tests with no added test of the same payload, body hash included (a pure rename or move keeps both)."""
-    pool = Counter(f.payload_hash for f in added)
-    left = []
-    for f in removed:
-        if pool[f.payload_hash] > 0:
-            pool[f.payload_hash] -= 1
+def _provider_cases(f: CanonicalFact) -> int:
+    return max(1, int(f.payload.get("provider_cases", 1)))
+
+
+def _class_scope(f: CanonicalFact) -> tuple[str, str]:
+    return (f.identity["path"], f.identity["class_fqn"])
+
+
+def _pair_by_key(
+    removed: list[CanonicalFact],
+    rem_added: list[CanonicalFact],
+    key_fn: Callable[[CanonicalFact], Any],
+) -> list[CanonicalFact]:
+    unmatched: list[CanonicalFact] = []
+    for r in removed:
+        target_key = key_fn(r)
+        idx = next((i for i, a in enumerate(rem_added) if key_fn(a) == target_key), None)
+        if idx is None:
+            unmatched.append(r)
         else:
-            left.append(f)
-    return left
+            rem_added.pop(idx)
+    return unmatched
+
+
+def _unmatched_tests(
+    removed: list[CanonicalFact], added: list[CanonicalFact]
+) -> tuple[list[CanonicalFact], list[CanonicalFact]]:
+    """Exact 1:1 move/rename pairing by `payload_hash` (strictly same-class pass first, cross-class second)."""
+    rem_added = list(added)
+    after_same = _pair_by_key(removed, rem_added, lambda f: (f.payload_hash, _class_scope(f)))
+    still_removed = _pair_by_key(after_same, rem_added, lambda f: f.payload_hash)
+    return still_removed, rem_added
+
+
+def _can_absorb_test(slot: CanonicalFact, removed: CanonicalFact) -> bool:
+    """Strength invariants required for `slot` to absorb `removed`."""
+    tp, rp = slot.payload, removed.payload
+    if tp["abstract"] or (tp["assertions"] + tp["expects"] + len(tp["expect_exception"])) < 1:
+        return False
+    if tp["assertions"] < rp["assertions"] or tp["expects"] < rp["expects"]:
+        return False
+    if not (Counter(tp["expect_exception"]) >= Counter(rp["expect_exception"])):
+        return False
+    return tp["skips"] <= rp["skips"] and tp["incompletes"] <= rp["incompletes"]
+
+
+def _slot_sort_key(item: list[Any]) -> tuple[Any, ...]:
+    f, p = item[0], item[0].payload
+    return (
+        p["assertions"],
+        p["expects"],
+        len(p["expect_exception"]),
+        -p["skips"],
+        -p["incompletes"],
+        f.origin.line or 0,
+        f.identity["method"],
+    )
+
+
+def _removed_sort_key(r: CanonicalFact) -> tuple[Any, ...]:
+    p = r.payload
+    return (p["assertions"], p["expects"], len(p["expect_exception"]), _provider_cases(r), r.identity["method"])
+
+
+def _build_absorption_pools(
+    remaining_added: list[CanonicalFact],
+    grown: Sequence[tuple[CanonicalFact, int]],
+) -> dict[tuple[str, str], list[list[Any]]]:
+    pools: dict[tuple[str, str], list[list[Any]]] = {}
+    for a in remaining_added:
+        cases = _provider_cases(a)
+        if cases >= 2:
+            pools.setdefault(_class_scope(a), []).append([a, cases])
+    for t, delta in grown:
+        if delta > 0:
+            pools.setdefault(_class_scope(t), []).append([t, delta])
+    for slots in pools.values():
+        slots.sort(key=_slot_sort_key)
+    return pools
+
+
+def _absorb_scope(rem_list: list[CanonicalFact], slots: list[list[Any]]) -> list[CanonicalFact]:
+    unabsorbed: list[CanonicalFact] = []
+    for r in sorted(rem_list, key=_removed_sort_key, reverse=True):
+        need = _provider_cases(r)
+        slot = next((s for s in slots if s[1] >= need and _can_absorb_test(s[0], r)), None)
+        if slot is not None:
+            slot[1] -= need
+        else:
+            unabsorbed.append(r)
+    return unabsorbed
+
+
+def _absorb_same_class_tests(
+    still_removed: list[CanonicalFact],
+    remaining_added: list[CanonicalFact],
+    grown: Sequence[tuple[CanonicalFact, int]],
+) -> list[CanonicalFact]:
+    """Greedy conservative absorption within the same `(path, class_fqn)`."""
+    if not still_removed:
+        return []
+    pools = _build_absorption_pools(remaining_added, grown)
+    if not pools:
+        return still_removed
+    by_scope: dict[tuple[str, str], list[CanonicalFact]] = {}
+    for r in still_removed:
+        by_scope.setdefault(_class_scope(r), []).append(r)
+    unabsorbed: list[CanonicalFact] = []
+    for scope, rem_list in by_scope.items():
+        slots = pools.get(scope)
+        unabsorbed.extend(_absorb_scope(rem_list, slots) if slots else rem_list)
+    return unabsorbed
 
 
 def _removed_violation(f: CanonicalFact) -> SlopViolation:
@@ -323,6 +425,20 @@ def php_test_delta(base: list[CanonicalFact], target: list[CanonicalFact]) -> tu
     return [f for f in base if _test_key(f) not in tk], [f for f in target if _test_key(f) not in bk]
 
 
+def php_test_provider_growth(base: list[CanonicalFact], target: list[CanonicalFact]) -> list[tuple[CanonicalFact, int]]:
+    """Tests present in both BASE and TARGET (by `_test_key`) without `_weakness` whose `provider_cases` grew."""
+    by_key = {_test_key(f): f for f in base}
+    out: list[tuple[CanonicalFact, int]] = []
+    for t in target:
+        b = by_key.get(_test_key(t))
+        if b is None or _weakness(b, t):
+            continue
+        delta = _provider_cases(t) - _provider_cases(b)
+        if delta > 0:
+            out.append((t, delta))
+    return out
+
+
 def _tests(base: list[CanonicalFact], target: list[CanonicalFact], path: str) -> list[SlopViolation]:
     by_key = {_test_key(f): f for f in base}
     res: list[SlopViolation] = []
@@ -333,12 +449,19 @@ def _tests(base: list[CanonicalFact], target: list[CanonicalFact], path: str) ->
             name = _symbol(t)
             res.append(SlopViolation(path, t.origin.line or 1, WEAKENED, f"PHPUnit test weakened: {name} ({'; '.join(why)})", name))
     removed, added = php_test_delta(base, target)
-    return res + [_removed_violation(f) for f in _unmatched_removed(removed, added)]
+    grown = php_test_provider_growth(base, target)
+    return res + compare_php_tests_across(removed, added, grown)
 
 
-def compare_php_tests_across(removed: list[CanonicalFact], added: list[CanonicalFact]) -> list[SlopViolation]:
-    """Cross-file rename/move matching: removed `php.test` facts nobody re-added (same payload) are violations."""
-    return sorted((_removed_violation(f) for f in _unmatched_removed(removed, added)), key=lambda v: (v.file, v.line, v.message))
+def compare_php_tests_across(
+    removed: list[CanonicalFact],
+    added: list[CanonicalFact],
+    grown: Sequence[tuple[CanonicalFact, int]] = (),
+) -> list[SlopViolation]:
+    """Cross-file rename/move matching followed by same-class `@dataProvider` consolidation."""
+    still_removed, remaining_added = _unmatched_tests(removed, added)
+    unabsorbed = _absorb_same_class_tests(still_removed, remaining_added, grown)
+    return sorted((_removed_violation(f) for f in unabsorbed), key=lambda v: (v.file, v.line, v.message))
 
 
 def _degraded(b: Analysis, t: Analysis, path: str, key: Callable[[str], str]) -> tuple[list[SlopViolation], set[str]]:

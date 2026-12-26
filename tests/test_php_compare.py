@@ -616,3 +616,434 @@ def test_exempt_receives_full_symbol_on_renamed_entry() -> None:
 def test_exempt_does_not_silence_unknown_anchor() -> None:
     target = _m("a();\n// @phpstan-ignore foo.bar")
     assert _exempt_cats(_m("a();"), target, lambda symbol, tool, codes: True) == ["php_suppression_anchor_unknown"]
+
+
+# --- weighted @dataProvider / #[DataProvider] same-class test consolidation --------------------------
+
+
+def _test_cls(methods: str, cls_name: str = "XTest", ns: str = "V\\M\\Test", modifier: str = "") -> str:
+    return (
+        f"<?php\nnamespace {ns};\nuse PHPUnit\\Framework\\TestCase;\n"
+        "use PHPUnit\\Framework\\Attributes\\DataProvider;\n"
+        f"{modifier}class {cls_name} extends TestCase\n{{\n{methods}}}\n"
+    )
+
+
+def _scan_php_transition(monkeypatch, entries: list[tuple[str, str, str]], blobs: dict[str, bytes]):
+    require_php()
+    from agent_ratchet.php import scan
+
+    monkeypatch.setattr(scan, "git_cat_bytes", lambda spec, cwd=None: blobs.get(spec))
+    cfg = {"languages": ["php"], "frameworks": [], "php_paths": ["app/code/"]}
+    return scan.php_transition_violations(entries, "BASE", "", cfg, cfg)
+
+
+def test_consolidating_three_tests_into_new_dataprovider_test_passes(monkeypatch) -> None:
+    require_php()
+    from agent_ratchet.php.compare import compare_php_entry
+
+    base = _test_cls(
+        """
+    public function testCaseA(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(2, 1 + 1);
+    }
+    public function testCaseB(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(4, 2 + 2);
+    }
+    public function testCaseC(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(6, 3 + 3);
+    }
+"""
+    )
+    target = _test_cls(
+        """
+    public static function casesProvider(): array {
+        return [
+            'a' => [2, 1],
+            'b' => [4, 2],
+            'c' => [6, 3],
+        ];
+    }
+
+    /**
+     * @dataProvider casesProvider
+     */
+    public function testCases(int $expected, int $input): void {
+        $this->assertNotNull($this);
+        $this->assertSame($expected, $input + $input);
+    }
+"""
+    )
+    assert compare_php_entry(base.encode(), target.encode(), TEST_PATH, TEST_PATH, ()) == []
+    blobs = {f"BASE:{TEST_PATH}": base.encode(), f":{TEST_PATH}": target.encode()}
+    assert _scan_php_transition(monkeypatch, [("M", TEST_PATH, TEST_PATH)], blobs) == []
+
+
+def test_expanding_existing_dataprovider_absorbs_removed_duplicate(monkeypatch) -> None:
+    require_php()
+    from agent_ratchet.php.compare import compare_php_entry
+
+    base = _test_cls(
+        """
+    public static function casesProvider(): array {
+        return [
+            [2, 1],
+            [4, 2],
+        ];
+    }
+
+    #[DataProvider('casesProvider')]
+    public function testCases(int $expected, int $input): void {
+        $this->assertNotNull($this);
+        $this->assertSame($expected, $input * 2);
+    }
+
+    public function testDupThree(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(6, 3 * 2);
+    }
+
+    public function testDupFour(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(8, 4 * 2);
+    }
+"""
+    )
+    target = _test_cls(
+        """
+    public static function casesProvider(): array {
+        return [
+            [2, 1],
+            [4, 2],
+            [6, 3],
+            [8, 4],
+        ];
+    }
+
+    #[DataProvider('casesProvider')]
+    public function testCases(int $expected, int $input): void {
+        $this->assertNotNull($this);
+        $this->assertSame($expected, $input * 2);
+    }
+"""
+    )
+    assert compare_php_entry(base.encode(), target.encode(), TEST_PATH, TEST_PATH, ()) == []
+    blobs = {f"BASE:{TEST_PATH}": base.encode(), f":{TEST_PATH}": target.encode()}
+    assert _scan_php_transition(monkeypatch, [("M", TEST_PATH, TEST_PATH)], blobs) == []
+
+    # Simultaneous rename + expansion (2 -> 4) absorbs the renamed 2-case test + 2 removed 1-case tests,
+    # but blocks if a 3rd 1-case test was also deleted (5 -> 4).
+    renamed_target = target.replace("function testCases", "function testAllCases")
+    assert compare_php_entry(base.encode(), renamed_target.encode(), TEST_PATH, TEST_PATH, ()) == []
+    extra_removed_base = base.replace(
+        "    public function testDupFour",
+        "    public function testDupExtra(): void {\n        $this->assertNotNull($this);\n        $this->assertSame(10, 5 * 2);\n    }\n\n    public function testDupFour",
+    )
+    over_deleted = compare_php_entry(extra_removed_base.encode(), renamed_target.encode(), TEST_PATH, TEST_PATH, ())
+    assert [v.category for v in over_deleted] == ["php_test_removed"]
+
+
+def test_consolidation_blocks_when_assertions_expectations_or_capacity_insufficient(monkeypatch) -> None:
+    require_php()
+    from agent_ratchet.php.compare import compare_php_entry
+
+    three_removed = _test_cls(
+        """
+    public function testCaseA(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(2, 1 + 1);
+    }
+    public function testCaseB(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(4, 2 + 2);
+    }
+    public function testCaseC(): void {
+        $this->assertNotNull($this);
+        $this->assertSame(6, 3 + 3);
+    }
+"""
+    )
+
+    # (1) 3 removed tests vs 2-case provider -> 1 php_test_removed with exact SlopViolation format
+    two_cases_target = _test_cls(
+        """
+    public static function casesProvider(): array {
+        return [[2, 1], [4, 2]];
+    }
+    #[DataProvider('casesProvider')]
+    public function testCases(int $e, int $i): void {
+        $this->assertNotNull($this);
+        $this->assertSame($e, $i + $i);
+    }
+"""
+    )
+    found_cap = compare_php_entry(three_removed.encode(), two_cases_target.encode(), TEST_PATH, TEST_PATH, ())
+    assert len(found_cap) == 1
+    assert found_cap[0].file == TEST_PATH
+    assert found_cap[0].category == "php_test_removed"
+    assert found_cap[0].message.startswith("PHPUnit test removed: V\\M\\Test\\XTest::testCase")
+    assert found_cap[0].snippet.startswith("V\\M\\Test\\XTest::testCase")
+
+    # (2) 3-case provider, but 1 assertion instead of 2 -> 3 php_test_removed
+    weaker_assertions_target = _test_cls(
+        """
+    public static function casesProvider(): array {
+        return [[2, 1], [4, 2], [6, 3]];
+    }
+    #[DataProvider('casesProvider')]
+    public function testCases(int $e, int $i): void {
+        $this->assertSame($e, $i + $i);
+    }
+"""
+    )
+    found_weak = compare_php_entry(three_removed.encode(), weaker_assertions_target.encode(), TEST_PATH, TEST_PATH, ())
+    assert [v.category for v in found_weak] == ["php_test_removed", "php_test_removed", "php_test_removed"]
+
+    # (3) Mock expects, expectException multiset, skips, and zero-assertion provider invariants
+    rich_base = _test_cls(
+        """
+    public function testExcA(): void {
+        $m->expects($this->once())->method('run');
+        $this->expectException(\\RuntimeException::class);
+        $this->expectExceptionMessage('a');
+        $this->expectExceptionMessage('b');
+    }
+    public function testExcB(): void {
+        $m->expects($this->once())->method('run');
+        $this->expectException(\\RuntimeException::class);
+        $this->expectExceptionMessage('c');
+        $this->expectExceptionMessage('d');
+    }
+"""
+    )
+    missing_second_msg_target = _test_cls(
+        """
+    public static function excProvider(): array { return [['a'], ['c']]; }
+    #[DataProvider('excProvider')]
+    public function testExc(string $msg): void {
+        $m->expects($this->once())->method('run');
+        $this->expectException(\\RuntimeException::class);
+        $this->expectExceptionMessage($msg);
+    }
+"""
+    )
+    assert [
+        v.category for v in compare_php_entry(rich_base.encode(), missing_second_msg_target.encode(), TEST_PATH, TEST_PATH, ())
+    ] == ["php_test_removed", "php_test_removed"]
+
+    skip_target = _test_cls(
+        """
+    public static function casesProvider(): array { return [[2, 1], [4, 2], [6, 3]]; }
+    #[DataProvider('casesProvider')]
+    public function testCases(int $e, int $i): void {
+        $this->markTestSkipped('skip');
+        $this->assertNotNull($this);
+        $this->assertSame($e, $i + $i);
+    }
+"""
+    )
+    assert len(compare_php_entry(three_removed.encode(), skip_target.encode(), TEST_PATH, TEST_PATH, ())) == 3
+
+    zero_assert_base = _test_cls("    public function testNoAssertA(): void {}\n    public function testNoAssertB(): void {}\n")
+    zero_assert_target = _test_cls(
+        "    public static function p(): array { return [[1], [2]]; }\n"
+        "    #[DataProvider('p')]\n    public function testAll(int $x): void {}\n"
+    )
+    assert len(compare_php_entry(zero_assert_base.encode(), zero_assert_target.encode(), TEST_PATH, TEST_PATH, ())) == 2
+
+    # (4) Another class in another file -> no cross-class / cross-file absorption
+    other_path = "app/code/V/M/Test/Unit/YTest.php"
+    other_target = _test_cls(
+        """
+    public static function casesProvider(): array {
+        return [[2, 1], [4, 2], [6, 3]];
+    }
+    #[DataProvider('casesProvider')]
+    public function testCases(int $e, int $i): void {
+        $this->assertNotNull($this);
+        $this->assertSame($e, $i + $i);
+    }
+""",
+        cls_name="YTest",
+    )
+    blobs = {
+        f"BASE:{TEST_PATH}": three_removed.encode(),
+        f":{TEST_PATH}": _test_cls("").encode(),
+        f":{other_path}": other_target.encode(),
+    }
+    cross_found = _scan_php_transition(
+        monkeypatch,
+        [("M", TEST_PATH, TEST_PATH), ("A", other_path, other_path)],
+        blobs,
+    )
+    assert [v.category for v in cross_found] == ["php_test_removed", "php_test_removed", "php_test_removed"]
+
+
+def test_dataprovider_consumed_exact_move_cannot_double_absorb() -> None:
+    require_php()
+    from agent_ratchet.php.compare import compare_php_entry
+
+    base = _test_cls(
+        """
+    public static function prov(): array {
+        return [[1], [2], [3]];
+    }
+    #[DataProvider('prov')]
+    public function testExistingProvider(int $x): void {
+        $this->assertGreaterThan(0, $x);
+    }
+    public function testExtraA(): void {
+        $this->assertGreaterThan(0, 10);
+    }
+    public function testExtraB(): void {
+        $this->assertGreaterThan(0, 20);
+    }
+"""
+    )
+    # Pure rename of testExistingProvider -> testRenamedProvider (1:1 match) + deleting testExtraA/B
+    pure_rename_plus_delete = _test_cls(
+        """
+    public static function prov(): array {
+        return [[1], [2], [3]];
+    }
+    #[DataProvider('prov')]
+    public function testRenamedProvider(int $x): void {
+        $this->assertGreaterThan(0, $x);
+    }
+"""
+    )
+    assert [
+        v.category for v in compare_php_entry(base.encode(), pure_rename_plus_delete.encode(), TEST_PATH, TEST_PATH, ())
+    ] == ["php_test_removed", "php_test_removed"]
+
+    # Rename + body edit (skips 1:1 match, enters consolidation with capacity=3, but testExistingProvider itself had 3 cases!)
+    edited_rename_plus_delete = pure_rename_plus_delete.replace("int $x", "int $val").replace("$x)", "$val)")
+    assert [
+        v.category for v in compare_php_entry(base.encode(), edited_rename_plus_delete.encode(), TEST_PATH, TEST_PATH, ())
+    ] == ["php_test_removed", "php_test_removed"]
+
+
+def test_two_pass_unmatched_tests_prevents_cross_class_steal_and_absorption(monkeypatch) -> None:
+    require_php()
+    from agent_ratchet.php.compare import compare_php_entry
+
+    # Same-file multi-class: ClassATest deletes testA (no growth in ClassATest), while ClassBTest
+    # renames testB -> testB2 (identical body/payload_hash to testA) and grows testProv by +1.
+    same_file_base = (
+        "<?php\nnamespace V\\M\\Test;\n"
+        "use PHPUnit\\Framework\\TestCase;\n"
+        "use PHPUnit\\Framework\\Attributes\\DataProvider;\n"
+        "class ClassATest extends TestCase {\n"
+        "    public function testA(): void { $this->assertSame(1, 1); }\n"
+        "}\n"
+        "class ClassBTest extends TestCase {\n"
+        "    public static function prov(): array { return [[1], [2]]; }\n"
+        "    #[DataProvider('prov')]\n"
+        "    public function testProv(int $x): void { $this->assertSame(1, 1); }\n"
+        "    public function testB(): void { $this->assertSame(1, 1); }\n"
+        "}\n"
+    )
+    same_file_target = (
+        "<?php\nnamespace V\\M\\Test;\n"
+        "use PHPUnit\\Framework\\TestCase;\n"
+        "use PHPUnit\\Framework\\Attributes\\DataProvider;\n"
+        "class ClassATest extends TestCase {\n"
+        "}\n"
+        "class ClassBTest extends TestCase {\n"
+        "    public static function prov(): array { return [[1], [2], [3]]; }\n"
+        "    #[DataProvider('prov')]\n"
+        "    public function testProv(int $x): void { $this->assertSame(1, 1); }\n"
+        "    public function testB2(): void { $this->assertSame(1, 1); }\n"
+        "}\n"
+    )
+    same_file_found = compare_php_entry(same_file_base.encode(), same_file_target.encode(), TEST_PATH, TEST_PATH, ())
+    assert [(v.category, v.snippet) for v in same_file_found] == [("php_test_removed", "V\\M\\Test\\ClassATest::testA")]
+
+    # Cross-file multi-class: ClassATest in ATest.php vs ClassBTest in BTest.php
+    path_a = "app/code/V/M/Test/Unit/ClassATest.php"
+    path_b = "app/code/V/M/Test/Unit/ClassBTest.php"
+    base_a = _test_cls("    public function testA(): void { $this->assertSame(1, 1); }\n", cls_name="ClassATest")
+    target_a = _test_cls("", cls_name="ClassATest")
+    base_b = _test_cls(
+        "    public static function prov(): array { return [[1], [2]]; }\n"
+        "    #[DataProvider('prov')]\n"
+        "    public function testProv(int $x): void { $this->assertSame(1, 1); }\n"
+        "    public function testB(): void { $this->assertSame(1, 1); }\n",
+        cls_name="ClassBTest",
+    )
+    target_b = _test_cls(
+        "    public static function prov(): array { return [[1], [2], [3]]; }\n"
+        "    #[DataProvider('prov')]\n"
+        "    public function testProv(int $x): void { $this->assertSame(1, 1); }\n"
+        "    public function testB2(): void { $this->assertSame(1, 1); }\n",
+        cls_name="ClassBTest",
+    )
+    cross_found = _scan_php_transition(
+        monkeypatch,
+        [("M", path_a, path_a), ("M", path_b, path_b)],
+        {
+            f"BASE:{path_a}": base_a.encode(),
+            f":{path_a}": target_a.encode(),
+            f"BASE:{path_b}": base_b.encode(),
+            f":{path_b}": target_b.encode(),
+        },
+    )
+    assert [(v.category, v.snippet) for v in cross_found] == [("php_test_removed", "V\\M\\Test\\ClassATest::testA")]
+
+
+def test_provider_growth_skips_weakened_test_and_can_absorb_rejects_abstract() -> None:
+    require_php()
+    from agent_ratchet.php.compare import _can_absorb_test, compare_php_entry, php_test_provider_growth
+    from agent_ratchet.php.extract import TEST, analyze
+
+    weakened_growth_base = _test_cls(
+        """
+    public static function prov(): array { return [[1], [2]]; }
+    #[DataProvider('prov')]
+    public function testProv(int $x): void {
+        $this->assertNotNull($x);
+        $this->assertGreaterThan(0, $x);
+    }
+    public function testDup(): void {
+        $this->assertGreaterThan(0, 1);
+    }
+"""
+    )
+    weakened_growth_target = _test_cls(
+        """
+    public static function prov(): array { return [[1], [2], [3], [4]]; }
+    #[DataProvider('prov')]
+    public function testProv(int $x): void {
+        $this->assertGreaterThan(0, $x);
+    }
+"""
+    )
+    b_facts = [f for f in analyze(weakened_growth_base.encode(), TEST_PATH).facts if f.kind == TEST]
+    t_facts = [f for f in analyze(weakened_growth_target.encode(), TEST_PATH).facts if f.kind == TEST]
+    assert php_test_provider_growth(b_facts, t_facts) == []
+    found_weak = compare_php_entry(weakened_growth_base.encode(), weakened_growth_target.encode(), TEST_PATH, TEST_PATH, ())
+    assert sorted(v.category for v in found_weak) == ["php_test_removed", "php_test_weakened"]
+
+    abstract_base = _test_cls(
+        """
+    public function testOne(): void { $this->assertTrue(true); }
+    public function testTwo(): void { $this->assertTrue(true); }
+""",
+        modifier="abstract ",
+    )
+    abstract_target = _test_cls(
+        """
+    public static function prov(): array { return [[1], [2]]; }
+    #[DataProvider('prov')]
+    public function testAll(int $x): void { $this->assertTrue($x > 0); }
+""",
+        modifier="abstract ",
+    )
+    ab_b_facts = [f for f in analyze(abstract_base.encode(), TEST_PATH).facts if f.kind == TEST]
+    ab_t_facts = [f for f in analyze(abstract_target.encode(), TEST_PATH).facts if f.kind == TEST]
+    assert _can_absorb_test(ab_t_facts[0], ab_b_facts[0]) is False
+    found_abs = compare_php_entry(abstract_base.encode(), abstract_target.encode(), TEST_PATH, TEST_PATH, ())
+    assert [v.category for v in found_abs] == ["php_test_removed", "php_test_removed"]

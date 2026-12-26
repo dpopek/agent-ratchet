@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from agent_ratchet.php.array_keys import count_unique_array_elements
 from agent_ratchet.php.directives import PhpDecodeError, namespace_resolver, symbol_path
 from agent_ratchet.php.parser import ParsedPhp, norm_hash
 
@@ -24,6 +25,9 @@ _TEST_TAG = re.compile(r"@test(?![\w-])")
 _PROVIDER_TAG = re.compile(r"@dataProvider[ \t]+([^\s*]+)")
 _NAMES = {"name", "qualified_name"}
 _SETUP_HOOKS = frozenset({"setup", "setupbeforeclass"})  # PHP method names are case-insensitive
+_NESTED_PROVIDER_SCOPES = frozenset(
+    {"anonymous_function", "arrow_function", "anonymous_class", "function_definition", "class_declaration"}
+)
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,7 @@ class TestFacts:
     span: tuple[int, int] = (0, 0)
     abstract: bool = False  # PHPUnit does not run an abstract class
     body_hash: str = ""  # normalized body; removed/added tests pair only on an identical body (R6)
+    provider_cases: int = 1
 
 
 def _text(node: Any, source: bytes) -> str:
@@ -203,6 +208,85 @@ def _hook_counts(cls: Any, source: bytes, aliases: dict[str, str]) -> tuple[int,
     return skips, incompletes
 
 
+def _return_array_cases(ret: Any, source: bytes) -> int | None:
+    exprs = [c for c in ret.children if c.is_named and c.type != "comment"]
+    if len(exprs) != 1 or exprs[0].type != "array_creation_expression" or ret.has_error or exprs[0].has_error:
+        return None
+    return count_unique_array_elements(exprs[0], source)
+
+
+def _top_level_yields(body: Any) -> int:
+    count = 0
+    stack = [c for c in body.children if c.type in ("expression_statement", "parenthesized_expression", "yield_expression")]
+    while stack:
+        cur = stack.pop()
+        if cur.has_error:
+            continue
+        if cur.type == "yield_expression":
+            if not any(c.type in ("from", "yield from") for c in cur.children):
+                count += 1
+        elif cur.type in ("expression_statement", "parenthesized_expression"):
+            stack.extend(cur.children)
+    return count
+
+
+def _provider_body_cases(body: Any, source: bytes) -> int:
+    """Conservative static lower bound on cases yielded/returned by a local provider method body."""
+    returns: list[Any] = []
+    has_yield = False
+    stack = list(reversed(body.children))
+    while stack:
+        cur = stack.pop()
+        if cur.type in _NESTED_PROVIDER_SCOPES:
+            continue
+        if cur.type == "return_statement":
+            returns.append(cur)
+        elif cur.type == "yield_expression":
+            has_yield = True
+        stack.extend(reversed(cur.children))
+    if returns and has_yield:
+        return 1
+    if returns:
+        counts = [_return_array_cases(r, source) for r in returns]
+        if any(c is None for c in counts):
+            return 1
+        return min(c for c in counts if c is not None)
+    return _top_level_yields(body)
+
+
+def _class_method_bodies(cls: Any, source: bytes) -> dict[str, list[Any]]:
+    out: dict[str, list[Any]] = {}
+    body = cls.child_by_field_name("body")
+    for member in body.children if body is not None else ():
+        if member.type != "method_declaration":
+            continue
+        name = member.child_by_field_name("name")
+        if name is not None:
+            out.setdefault(_text(name, source).lower(), []).append(member.child_by_field_name("body"))
+    return out
+
+
+def _resolve_provider_cases(
+    providers: tuple[str, ...], method_bodies: dict[str, list[Any]], cache: dict[str, int], source: bytes
+) -> int:
+    if not providers:
+        return 1
+    seen: set[str] = set()
+    total = 0
+    for prov in providers:
+        key = prov.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if "::" in prov or key not in method_bodies:
+            total += 1
+            continue
+        if key not in cache:
+            cache[key] = min((_provider_body_cases(b, source) if b is not None else 1) for b in method_bodies[key])
+        total += cache[key]
+    return max(1, total)
+
+
 def collect_tests(parsed: ParsedPhp, path: str = "") -> list[TestFacts]:
     """Tests of every PHPUnit test class in the file; `path` only feeds the `Test/`/`tests/` name heuristic."""
     source = parsed.source
@@ -215,6 +299,8 @@ def collect_tests(parsed: ParsedPhp, path: str = "") -> list[TestFacts]:
             continue
         class_fqn = symbol_path(cls, source, ns_at(cls.start_byte))
         hook_skips, hook_incompletes = _hook_counts(cls, source, aliases)
+        method_bodies = _class_method_bodies(cls, source)
+        provider_cache: dict[str, int] = {}
         abstract = any(c.type == "abstract_modifier" for c in cls.children)
         for method in (n for n in _walk(cls) if n.type == "method_declaration"):
             name_node = method.child_by_field_name("name")
@@ -225,6 +311,7 @@ def collect_tests(parsed: ParsedPhp, path: str = "") -> list[TestFacts]:
             if not _is_test_method(method, name, source, aliases):
                 continue
             c = _count_body(body, source, aliases)
+            providers = _providers(method, source, aliases)
             out.append(
                 TestFacts(
                     class_fqn=class_fqn,
@@ -234,11 +321,12 @@ def collect_tests(parsed: ParsedPhp, path: str = "") -> list[TestFacts]:
                     expect_exception=tuple(sorted(c["x"])),
                     skips=c["s"] + hook_skips,
                     incompletes=c["i"] + hook_incompletes,
-                    data_providers=_providers(method, source, aliases),
+                    data_providers=providers,
                     line=method.start_point.row + 1,
                     span=(method.start_byte, method.end_byte),
                     abstract=abstract,
                     body_hash=norm_hash(body, source),
+                    provider_cases=_resolve_provider_cases(providers, method_bodies, provider_cache, source),
                 )
             )
     return out
