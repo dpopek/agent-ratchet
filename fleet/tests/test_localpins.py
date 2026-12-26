@@ -11,10 +11,12 @@ import pytest
 from fakes import FakeConfirm, Route, make_deps, real_git
 from guard_fleet import cli
 from guard_fleet.config import FleetConfig, LocalPin
+from guard_fleet.deps import ConfirmResult
 from guard_fleet.env import base_child_env
 from guard_fleet.exits import FleetExit, UsageError
 from guard_fleet.localpins import LocalPinStatus, inspect_local_pins, rewrite_toml_sha_text, update_local_pin
 from guard_fleet.mirror import UPSTREAM_URL
+from guard_fleet.proc import Result
 from guard_fleet.selfpin import run_self_pin
 from guard_fleet.status import StatusReport, collect_status, render_status, run_status
 from guard_fleet.target import Target
@@ -170,7 +172,7 @@ def test_inspect_local_pins_edge_cases(tmp_path: Path, fleet_home: Path) -> None
     assert by_short["ok-rec"].note == "no reference pin"
 
 
-def test_render_status_empty_local_pins_is_unchanged() -> None:
+def test_render_status_empty_local_pins_is_unchanged(tmp_path: Path) -> None:
     report = StatusReport((), Target("v4.0.1", "a" * 40, (4, 0, 1)), None, None)
     rendered = render_status(report)
     assert "local pins:" not in rendered
@@ -180,7 +182,7 @@ def test_render_status_empty_local_pins_is_unchanged() -> None:
         Target("v4.0.1", "a" * 40, (4, 0, 1)),
         None,
         None,
-        (LocalPinStatus("x", "toml_sha", Path("/tmp/x"), None, None, None, "ABSENT"),),
+        (LocalPinStatus("x", "toml_sha", tmp_path / "x", None, None, None, "ABSENT"),),
     )
     assert "local pins:" in render_status(with_pin)
 
@@ -358,7 +360,7 @@ def test_self_pin_skips_absent_optional_and_rejects_missing_required(
     assert confirm_broken.reasons == []
     assert not deps_broken.dirs.self_lock.exists()
 
-    # 2) Present required pin + absent optional pin -> optional skipped, present updated, self.lock updated
+    # 2) Present required pin + absent optional pin -> preview shows old/new SHA, optional skipped, both updated
     present_cfg = tmp_path / "present.toml"
     present_cfg.write_text(f'[ratchet]\nsha = "{old_sha}"\n', encoding="utf-8")
     absent_opt = tmp_path / "absent-opt.toml"
@@ -366,12 +368,21 @@ def test_self_pin_skips_absent_optional_and_rejects_missing_required(
                            optional=False, toml_table="ratchet", toml_key="sha")
     pin_opt = LocalPin(short="opt-cfg", path=absent_opt, pin_kind="toml_sha",
                        optional=True, toml_table="ratchet", toml_key="sha")
-    confirm2 = FakeConfirm(["approved"])
-    deps2 = make_deps(fleet_home, confirm=confirm2, environ=environ)
+    tables2: list[str] = []
+    deps2 = make_deps(fleet_home, environ=environ)
+    deps2 = deps2.__class__(
+        run=deps2.run,
+        confirm=lambda _r: (tables2.append(deps2.out.getvalue()), ConfirmResult("approved", ""))[1],
+        clock=deps2.clock, sleep=deps2.sleep, environ=deps2.environ,
+        dirs=deps2.dirs, out=deps2.out, err=deps2.err, platform=deps2.platform,
+    )
     cfg2 = FleetConfig(worktree_root=tmp_path / "wt", consumers=(), local_pins=(pin_present, pin_opt))
     assert run_self_pin(deps2, git, "v4.0.1", cfg2) == FleetExit.OK
-    assert len(confirm2.reasons) == 1
-    assert "local-cfg" in deps2.out.getvalue()
+    assert len(tables2) == 1
+    assert old_sha[:12] in tables2[0] and new_sha[:12] in tables2[0]
+    assert "local-cfg" in tables2[0] and str(present_cfg) in tables2[0]
+    assert "opt-cfg" not in tables2[0]
+    assert f"local-cfg: updated {present_cfg} -> {new_sha[:12]}" in deps2.out.getvalue()
     assert deps2.dirs.self_lock.read_text(encoding="utf-8") == f"{new_sha}\n"
     assert f'sha = "{new_sha}"' in present_cfg.read_text(encoding="utf-8")
     assert not absent_opt.exists()
@@ -402,3 +413,134 @@ def test_self_pin_skips_absent_optional_and_rejects_missing_required(
     assert cli.main(["--expect-sha", old_sha, "self-pin", "v4.0.1"]) == 0
     assert deps4.dirs.self_lock.read_text(encoding="utf-8") == f"{new_sha}\n"
     assert f'sha = "{new_sha}"' in present_cfg.read_text(encoding="utf-8")
+
+
+def test_self_pin_preview_and_preflight_for_venv_receipt(tmp_path: Path, fleet_home: Path) -> None:
+    _bare, shas, environ = _setup_mirror(tmp_path, fleet_home)
+    new_sha = shas["v4.0.1"]
+    git = real_git()
+
+    receipt = tmp_path / "local-venv" / "commit"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text("not-hex\n", encoding="utf-8")
+    venv = tmp_path / "local-venv" / "venv"
+    pin = LocalPin(short="local-venv", path=receipt, pin_kind="venv_receipt", venv=venv)
+    cfg = FleetConfig(worktree_root=tmp_path / "wt", consumers=(), local_pins=(pin,))
+
+    # 1) Busy venv (pgrep rc=0) fails BEFORE confirm.ask and BEFORE writing self.lock
+    confirm_busy = FakeConfirm(["approved"])
+    deps_busy = make_deps(
+        fleet_home,
+        routes=[Route(match=("pgrep", "-f", f"{venv}/bin/"), rc=0)],
+        confirm=confirm_busy,
+        environ=environ,
+    )
+    with pytest.raises(UsageError, match="venv in use"):
+        run_self_pin(deps_busy, git, "v4.0.1", cfg)
+    assert confirm_busy.reasons == []
+    assert not deps_busy.dirs.self_lock.exists()
+
+    # 2) venv path is a regular file -> fails BEFORE confirm.ask and BEFORE writing self.lock
+    venv.write_text("not-a-dir", encoding="utf-8")
+    confirm_file = FakeConfirm(["approved"])
+    deps_file = make_deps(fleet_home, confirm=confirm_file, environ=environ)
+    with pytest.raises(UsageError, match="venv path is a file"):
+        run_self_pin(deps_file, git, "v4.0.1", cfg)
+    assert confirm_file.reasons == []
+    assert not deps_file.dirs.self_lock.exists()
+    venv.unlink()
+
+    # 3) Non-hex receipt shows 'invalid' -> new_sha[:12] and venv path in confirm preview, then updates
+    tables: list[str] = []
+    deps_ok = make_deps(fleet_home, environ=environ)
+    mirror = deps_ok.dirs.mirror
+    deps_ok.run.routes.extend([
+        Route(match=("pgrep", "-f", f"{venv}/bin/"), rc=1),
+        Route(match=("uv", "venv", "--clear", "--python", "3.11", str(venv)), rc=0),
+        Route(match=("uv", "pip", "install", "--python", f"{venv}/bin/python", "--no-config",
+                     f"agent-ratchet @ git+file://{mirror}@{new_sha}"), rc=0),
+        Route(match=lambda a: a[:2] == (str(venv / "bin" / "python"), "-I"),
+              effect=lambda a, cwd, env: _venv_route_result(a, new_sha)),
+    ])
+    deps_ok = deps_ok.__class__(
+        run=deps_ok.run,
+        confirm=lambda _r: (tables.append(deps_ok.out.getvalue()), ConfirmResult("approved", ""))[1],
+        clock=deps_ok.clock, sleep=deps_ok.sleep, environ=deps_ok.environ,
+        dirs=deps_ok.dirs, out=deps_ok.out, err=deps_ok.err, platform=deps_ok.platform,
+    )
+    assert run_self_pin(deps_ok, git, "v4.0.1", cfg) == FleetExit.OK
+    assert len(tables) == 1
+    assert "invalid" in tables[0] and new_sha[:12] in tables[0]
+    assert str(venv) in tables[0] and str(receipt) in tables[0]
+    assert receipt.read_text(encoding="utf-8") == f"{new_sha}\n"
+
+
+def test_self_pin_mid_loop_failure_reports_already_updated_and_pgrep_errors(
+    tmp_path: Path, fleet_home: Path,
+) -> None:
+    _bare, shas, environ = _setup_mirror(tmp_path, fleet_home)
+    old_sha, new_sha = shas["v4.0.0"], shas["v4.0.1"]
+    git = real_git()
+    mirror = fleet_home / ".local" / "share" / "guard-fleet" / "mirror.git"
+    mirror.mkdir(parents=True, exist_ok=True)
+
+    # 1) pgrep rc=2 / rc=127 / timeout reports 'pgrep check failed', not 'venv in use'
+    receipt = tmp_path / "local-venv" / "commit"
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text(old_sha + "\n", encoding="utf-8")
+    venv = tmp_path / "local-venv" / "venv"
+    venv_pin = LocalPin(short="local-venv", path=receipt, pin_kind="venv_receipt", venv=venv)
+
+    for rc, timed_out in ((2, False), (127, False), (124, True)):
+        deps_pg = make_deps(
+            fleet_home,
+            routes=[Route(
+                match=("pgrep", "-f", f"{venv}/bin/"),
+                effect=lambda a, cwd, env, r=rc, to=timed_out: Result(a, r, b"", b"", to),
+            )],
+            environ=environ,
+        )
+        with pytest.raises(UsageError) as exc_info:
+            update_local_pin(deps_pg, git, mirror, venv_pin, new_sha)
+        msg = str(exc_info.value)
+        assert "pgrep check failed" in msg
+        assert f"rc={rc}" in msg
+        assert f"timed_out={timed_out}" in msg
+        assert "venv in use" not in msg
+
+    # 2) uv venv / uv pip install timeout with empty stderr includes 'timed out'
+    deps_to = make_deps(
+        fleet_home,
+        routes=[
+            Route(match=("pgrep", "-f", f"{venv}/bin/"), rc=1),
+            Route(match=("uv", "venv"), effect=lambda a, cwd, env: Result(a, 124, b"", b"", True)),
+        ],
+        environ=environ,
+    )
+    with pytest.raises(UsageError, match="timed out"):
+        update_local_pin(deps_to, git, mirror, venv_pin, new_sha)
+
+    # 3) Mid-loop uv pip install failure reports already-updated targets
+    cfg_file = tmp_path / "local-cfg.toml"
+    cfg_file.write_text(f'[ratchet]\nsha = "{old_sha}"\n', encoding="utf-8")
+    toml_pin = LocalPin(short="local-cfg", path=cfg_file, pin_kind="toml_sha", toml_table="ratchet", toml_key="sha")
+    cfg = FleetConfig(worktree_root=tmp_path / "wt", consumers=(), local_pins=(toml_pin, venv_pin))
+
+    deps_mid = make_deps(
+        fleet_home,
+        routes=[
+            Route(match=("pgrep", "-f", f"{venv}/bin/"), rc=1),
+            Route(match=("uv", "venv", "--clear", "--python", "3.11", str(venv)), rc=0),
+            Route(match=("uv", "pip", "install"), effect=lambda a, cwd, env: Result(a, 124, b"", b"", True)),
+        ],
+        confirm=FakeConfirm(["approved"]),
+        environ=environ,
+    )
+    with pytest.raises(UsageError) as mid_exc:
+        run_self_pin(deps_mid, git, "v4.0.1", cfg)
+    err_msg = str(mid_exc.value)
+    assert "timed out" in err_msg
+    assert "already updated: self.lock, local-cfg" in err_msg
+    assert deps_mid.dirs.self_lock.read_text(encoding="utf-8") == f"{new_sha}\n"
+    assert f'sha = "{new_sha}"' in cfg_file.read_text(encoding="utf-8")
+    assert receipt.read_text(encoding="utf-8") == old_sha + "\n"

@@ -281,6 +281,7 @@ def test_local_pin_rejects_duplicate_and_reserved_short(tmp_path):
     (LOCAL_VENV_PIN + 'extras = "\\n"\n', r"local-venv: .*extras"),
     (LOCAL_VENV_PIN + 'python = ""\n', r"local-venv: .*python"),
     (LOCAL_VENV_PIN + 'python = "3.11 dev"\n', r"local-venv: .*python"),
+    (LOCAL_VENV_PIN + 'python = "3.11\\u007f"\n', r"local-venv: .*python"),
     (LOCAL_VENV_PIN + 'python = 311\n', r"local-venv: .*python"),
     (LOCAL_TOML_PIN.replace('"~/cfg/tool.toml"', '"rel/tool.toml"'), r"local-cfg: .*path.*not absolute"),
     (LOCAL_TOML_PIN.replace('"~/cfg/tool.toml"', '"{dir}/tool.toml"'), r"\{dir\}"),

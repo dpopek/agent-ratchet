@@ -224,7 +224,7 @@ def _local_pin_venv(who: str, raw: Mapping[str, Any], home: Path) -> tuple[Path,
     if not EXTRAS_RE.match(extras):
         raise _fail(who, f"extras {extras!r} does not match {EXTRAS_RE.pattern}")
     python = _str(who, raw, "python", "3.11")
-    if not python or any(ch.isspace() or ord(ch) < 32 for ch in python):
+    if not python or any(not ch.isprintable() or ch.isspace() for ch in python):
         raise _fail(who, f"python {python!r} must be a non-empty version without whitespace or control characters")
     return venv, extras, python
 

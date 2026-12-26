@@ -15,7 +15,7 @@ from .config import LocalPin
 from .deps import Deps
 from .exits import UsageError
 from .git import Git
-from .proc import low_priority_prefix
+from .proc import Result, low_priority_prefix
 from .target import release_tag_for
 from .venvinfo import installed_commit
 
@@ -39,15 +39,25 @@ class LocalPinStatus:
     note: str = ""
 
 
-def _read_pin_text(pin: LocalPin) -> tuple[str | None, LocalPinRelation | None, str]:
+@dataclass(frozen=True)
+class PlannedLocalPin:
+    pin: LocalPin
+    old_ref: str
+
+
+def _read_pin_text(pin: LocalPin) -> str | LocalPinStatus:
     try:
-        return pin.path.read_text(encoding="utf-8"), None, ""
+        return pin.path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return None, ("ABSENT" if pin.optional else "MISSING"), ""
+        rel: LocalPinRelation = "ABSENT" if pin.optional else "MISSING"
+        return LocalPinStatus(pin.short, pin.pin_kind, pin.path, None, None, None, rel, "")
     except UnicodeDecodeError:
-        return None, "INVALID", "invalid UTF-8"
+        return LocalPinStatus(pin.short, pin.pin_kind, pin.path, None, None, None, "INVALID", "invalid UTF-8")
     except OSError as exc:
-        return None, "INVALID", f"unreadable file: {exc.strerror or exc}"
+        return LocalPinStatus(
+            pin.short, pin.pin_kind, pin.path, None, None, None, "INVALID",
+            f"unreadable file: {exc.strerror or exc}",
+        )
 
 
 def _parse_toml_sha(pin: LocalPin, raw_text: str) -> tuple[str | None, str]:
@@ -83,10 +93,10 @@ def _compare_to_reference(recorded_sha: str, reference_sha: str | None) -> tuple
 
 def _inspect_one_pin(deps: Deps, git: Git, mirror: Path, pin: LocalPin,
                      reference_sha: str | None) -> LocalPinStatus:
-    raw_text, missing_rel, missing_note = _read_pin_text(pin)
-    if raw_text is None:
-        assert missing_rel is not None
-        return LocalPinStatus(pin.short, pin.pin_kind, pin.path, None, None, None, missing_rel, missing_note)
+    loaded = _read_pin_text(pin)
+    if isinstance(loaded, LocalPinStatus):
+        return loaded
+    raw_text = loaded
     if pin.pin_kind == "toml_sha":
         recorded_sha, parse_note = _parse_toml_sha(pin, raw_text)
     elif pin.pin_kind == "venv_receipt":
@@ -115,7 +125,7 @@ def inspect_local_pins(deps: Deps, git: Git, mirror: Path, pins: Sequence[LocalP
     return tuple(_inspect_one_pin(deps, git, mirror, pin, reference_sha) for pin in pins)
 
 
-def _atomic_write_text(path: Path, text: str, mode: int, *, encoding: str = "utf-8") -> None:
+def atomic_write_text(path: Path, text: str, mode: int, *, encoding: str = "utf-8") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     try:
@@ -185,32 +195,79 @@ def rewrite_toml_sha_text(raw_text: str, table: str, key: str, new_sha: str) -> 
     return updated
 
 
-def _preflight_one_pin(pin: LocalPin, target_sha: str) -> bool:
+def _check_venv_ready(deps: Deps, git: Git, mirror: Path, pin: LocalPin) -> Path:
+    if pin.venv is None:
+        raise UsageError(f"local_pin {pin.short!r}: missing venv")
+    if pin.venv.is_file():
+        raise UsageError(f"local_pin {pin.short!r}: venv path is a file: {pin.venv}")
+    busy = deps.run(("pgrep", "-f", f"{pin.venv}/bin/"), cwd=mirror, env=git.env, timeout=_PGREP_TIMEOUT)
+    if busy.rc == 1 and not busy.timed_out:
+        return pin.venv
+    if busy.rc == 0 and not busy.timed_out:
+        raise UsageError(f"local_pin {pin.short!r}: venv in use ({pin.venv})")
+    raise UsageError(
+        f"local_pin {pin.short!r}: pgrep check failed (rc={busy.rc}, timed_out={busy.timed_out}) for {pin.venv}"
+    )
+
+
+def _preflight_toml_pin(pin: LocalPin, target_sha: str) -> PlannedLocalPin:
+    if pin.toml_table is None or pin.toml_key is None:
+        raise UsageError(f"local_pin {pin.short!r}: missing toml_table or toml_key")
+    try:
+        raw_text = pin.path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise UsageError(f"local_pin {pin.short!r}: cannot read {pin.path}: {exc}") from exc
+    rewrite_toml_sha_text(raw_text, pin.toml_table, pin.toml_key, target_sha)
+    old_val = tomllib.loads(raw_text)[pin.toml_table][pin.toml_key]
+    return PlannedLocalPin(pin=pin, old_ref=old_val[:12])
+
+
+def _preflight_venv_pin(deps: Deps, git: Git, mirror: Path, pin: LocalPin) -> PlannedLocalPin:
+    _check_venv_ready(deps, git, mirror, pin)
+    try:
+        raw_text = pin.path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return PlannedLocalPin(pin=pin, old_ref="invalid")
+    except OSError as exc:
+        raise UsageError(f"local_pin {pin.short!r}: cannot read {pin.path}: {exc}") from exc
+    recorded, _ = _parse_receipt_sha(raw_text)
+    return PlannedLocalPin(pin=pin, old_ref=recorded[:12] if recorded is not None else "invalid")
+
+
+def _preflight_one_pin(deps: Deps, git: Git, mirror: Path, pin: LocalPin,
+                       target_sha: str) -> PlannedLocalPin | None:
     if not pin.path.exists():
         if pin.optional:
-            return False
+            return None
         raise UsageError(f"local_pin {pin.short!r}: missing required path {pin.path}")
     if pin.path.is_dir():
         raise UsageError(f"local_pin {pin.short!r}: path is a directory: {pin.path}")
     if pin.pin_kind == "toml_sha":
-        if pin.toml_table is None or pin.toml_key is None:
-            raise UsageError(f"local_pin {pin.short!r}: missing toml_table or toml_key")
-        try:
-            raw_text = pin.path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise UsageError(f"local_pin {pin.short!r}: cannot read {pin.path}: {exc}") from exc
-        rewrite_toml_sha_text(raw_text, pin.toml_table, pin.toml_key, target_sha)
-        return True
+        return _preflight_toml_pin(pin, target_sha)
     if pin.pin_kind == "venv_receipt":
-        if pin.venv is None:
-            raise UsageError(f"local_pin {pin.short!r}: missing venv")
-        return True
+        return _preflight_venv_pin(deps, git, mirror, pin)
     raise UsageError(f"local_pin {pin.short!r}: unsupported pin_kind {pin.pin_kind!r}")
 
 
-def preflight_local_pins(pins: Sequence[LocalPin], target_sha: str) -> tuple[LocalPin, ...]:
+def preflight_local_pins(deps: Deps, git: Git, mirror: Path, pins: Sequence[LocalPin],
+                         target_sha: str) -> tuple[PlannedLocalPin, ...]:
     """Validate required local pins before confirmation and return present pins to update."""
-    return tuple(pin for pin in pins if _preflight_one_pin(pin, target_sha))
+    planned: list[PlannedLocalPin] = []
+    for pin in pins:
+        item = _preflight_one_pin(deps, git, mirror, pin, target_sha)
+        if item is not None:
+            planned.append(item)
+    return tuple(planned)
+
+
+def _format_cmd_failure(pin: LocalPin, step: str, res: Result) -> str:
+    err = res.stderr.decode("utf-8", errors="replace").strip()[-300:]
+    if res.timed_out:
+        detail = f"{err} (timed out)" if err else "timed out"
+    else:
+        detail = err
+    suffix = f": {detail}" if detail else ""
+    return f"local_pin {pin.short!r}: {step} failed (rc={res.rc}){suffix}"
 
 
 def _update_toml_sha(pin: LocalPin, target_sha: str) -> str:
@@ -222,43 +279,37 @@ def _update_toml_sha(pin: LocalPin, target_sha: str) -> str:
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"local_pin {pin.short!r}: cannot read {pin.path}: {exc}") from exc
     updated = rewrite_toml_sha_text(raw_text, pin.toml_table, pin.toml_key, target_sha)
-    _atomic_write_text(pin.path, updated, mode)
+    atomic_write_text(pin.path, updated, mode)
     return f"{pin.short}: updated {pin.path} -> {target_sha[:12]}"
 
 
 def _update_venv_receipt(deps: Deps, git: Git, mirror: Path, pin: LocalPin, target_sha: str) -> str:
     if not SHA_RE.match(target_sha):
         raise UsageError(f"invalid target SHA {target_sha!r}")
-    if pin.venv is None:
-        raise UsageError(f"local_pin {pin.short!r}: missing venv")
     if pin.path.is_dir():
         raise UsageError(f"local_pin {pin.short!r}: path is a directory: {pin.path}")
-    busy = deps.run(("pgrep", "-f", f"{pin.venv}/bin/"), cwd=mirror, env=git.env, timeout=_PGREP_TIMEOUT)
-    if busy.rc != 1:
-        raise UsageError(f"local_pin {pin.short!r}: venv in use ({pin.venv})")
-    pin.venv.parent.mkdir(parents=True, exist_ok=True)
+    venv = _check_venv_ready(deps, git, mirror, pin)
+    venv.parent.mkdir(parents=True, exist_ok=True)
     prefix = low_priority_prefix()
     venv_res = deps.run(
-        prefix + ("uv", "venv", "--clear", "--python", pin.python, str(pin.venv)),
+        prefix + ("uv", "venv", "--clear", "--python", pin.python, str(venv)),
         cwd=mirror, env=git.env, timeout=_INSTALL_TIMEOUT,
     )
-    if venv_res.rc != 0:
-        err = venv_res.stderr.decode("utf-8", errors="replace").strip()[-300:]
-        raise UsageError(f"local_pin {pin.short!r}: uv venv failed (rc={venv_res.rc}): {err}")
+    if venv_res.rc != 0 or venv_res.timed_out:
+        raise UsageError(_format_cmd_failure(pin, "uv venv", venv_res))
     pkg = f"agent-ratchet[{pin.extras}]" if pin.extras else "agent-ratchet"
     spec = f"{pkg} @ git+file://{mirror}@{target_sha}"
     pip_res = deps.run(
-        prefix + ("uv", "pip", "install", "--python", f"{pin.venv}/bin/python", "--no-config", spec),
+        prefix + ("uv", "pip", "install", "--python", f"{venv}/bin/python", "--no-config", spec),
         cwd=mirror, env=git.env, timeout=_INSTALL_TIMEOUT,
     )
-    if pip_res.rc != 0:
-        err = pip_res.stderr.decode("utf-8", errors="replace").strip()[-300:]
-        raise UsageError(f"local_pin {pin.short!r}: uv pip install failed (rc={pip_res.rc}): {err}")
-    got = installed_commit(deps.run, git.env, pin.venv)
+    if pip_res.rc != 0 or pip_res.timed_out:
+        raise UsageError(_format_cmd_failure(pin, "uv pip install", pip_res))
+    got = installed_commit(deps.run, git.env, venv)
     if got != target_sha:
         raise UsageError(f"local_pin {pin.short!r}: installed commit {got or 'unknown'} != expected {target_sha}")
     mode = stat.S_IMODE(pin.path.stat().st_mode) if pin.path.exists() else 0o644
-    _atomic_write_text(pin.path, target_sha + "\n", mode, encoding="ascii")
+    atomic_write_text(pin.path, target_sha + "\n", mode, encoding="ascii")
     return f"{pin.short}: updated {pin.path} -> {target_sha[:12]}"
 
 

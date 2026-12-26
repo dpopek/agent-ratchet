@@ -188,7 +188,7 @@ def collect_status(deps: Deps, cfg: FleetConfig) -> StatusReport:
         self_pin = ("malformed" if self_malformed
                     else (release_tag_for(git, mirror, self_sha) or self_sha[:12]) if self_sha is not None
                     else None)
-        reference_sha = self_sha if self_sha is not None else (latest.sha if latest is not None else None)
+        reference_sha = self_sha if self_sha is not None else latest.sha
         local_pins = inspect_local_pins(deps, git, mirror, cfg.local_pins, reference_sha=reference_sha)
     finally:
         lock.release()
