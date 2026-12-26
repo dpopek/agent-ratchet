@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from agent_ratchet.php.array_keys import count_unique_array_elements
+from agent_ratchet.php.array_keys import count_unique_array_elements, count_unique_initializers
 from agent_ratchet.php.directives import PhpDecodeError, namespace_resolver, symbol_path
 from agent_ratchet.php.parser import ParsedPhp, norm_hash
 
@@ -215,19 +215,33 @@ def _return_array_cases(ret: Any, source: bytes) -> int | None:
     return count_unique_array_elements(exprs[0], source)
 
 
-def _top_level_yields(body: Any) -> int:
-    count = 0
-    stack = [c for c in body.children if c.type in ("expression_statement", "parenthesized_expression", "yield_expression")]
+_YIELD_CARRIERS = frozenset({"expression_statement", "parenthesized_expression", "yield_expression"})
+
+
+def _iter_top_level_yields(body: Any) -> list[Any]:
+    out: list[Any] = []
+    stack = list(reversed(body.children))
     while stack:
         cur = stack.pop()
-        if cur.has_error:
+        if cur.has_error or cur.type not in _YIELD_CARRIERS:
             continue
         if cur.type == "yield_expression":
-            if not any(c.type in ("from", "yield from") for c in cur.children):
-                count += 1
-        elif cur.type in ("expression_statement", "parenthesized_expression"):
-            stack.extend(cur.children)
-    return count
+            out.append(cur)
+        else:
+            stack.extend(reversed(cur.children))
+    return out
+
+
+def _top_level_yields(body: Any, source: bytes) -> int:
+    inits: list[Any] = []
+    for node in _iter_top_level_yields(body):
+        if any(c.type in ("from", "yield from") for c in node.children):
+            continue
+        elems = [c for c in node.children if c.type == "array_element_initializer"]
+        if len(elems) != 1:
+            return 0
+        inits.append(elems[0])
+    return count_unique_initializers(inits, source) or 0
 
 
 def _provider_body_cases(body: Any, source: bytes) -> int:
@@ -245,13 +259,13 @@ def _provider_body_cases(body: Any, source: bytes) -> int:
             has_yield = True
         stack.extend(reversed(cur.children))
     if returns and has_yield:
-        return 1
+        return 0
     if returns:
         counts = [_return_array_cases(r, source) for r in returns]
         if any(c is None for c in counts):
-            return 1
+            return 0
         return min(c for c in counts if c is not None)
-    return _top_level_yields(body)
+    return _top_level_yields(body, source)
 
 
 def _class_method_bodies(cls: Any, source: bytes) -> dict[str, list[Any]]:
@@ -279,10 +293,9 @@ def _resolve_provider_cases(
             continue
         seen.add(key)
         if "::" in prov or key not in method_bodies:
-            total += 1
             continue
         if key not in cache:
-            cache[key] = min((_provider_body_cases(b, source) if b is not None else 1) for b in method_bodies[key])
+            cache[key] = min((_provider_body_cases(b, source) if b is not None else 0) for b in method_bodies[key])
         total += cache[key]
     return max(1, total)
 

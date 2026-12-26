@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import re
 from typing import Any
 
@@ -125,6 +126,22 @@ def _step_elem_key(
     return eff, next_int, saw_neg
 
 
+def count_unique_initializers(elems: Sequence[Any], source: bytes) -> int | None:
+    """Exact count when every `array_element_initializer` has a statically provable, collision-free PHP key."""
+    seen: set[tuple[bool, int | str]] = set()
+    next_int: int | None = None
+    saw_neg = False
+    for elem in elems:
+        if elem.has_error:
+            return None
+        eff, next_int, saw_neg = _step_elem_key(elem, source, next_int, saw_neg)
+        tag = (isinstance(eff, str), eff)
+        if eff is None or tag in seen:
+            return None
+        seen.add(tag)
+    return len(elems)
+
+
 def count_unique_array_elements(arr_node: Any, source: bytes) -> int | None:
     """Exact element count when all elements have statically provable, collision-free PHP keys; else `None`."""
     elems: list[Any] = []
@@ -133,13 +150,4 @@ def count_unique_array_elements(arr_node: Any, source: bytes) -> int | None:
             elems.append(child)
         elif child.is_named and child.type != "comment":
             return None
-    seen: set[tuple[bool, int | str]] = set()
-    next_int: int | None = None
-    saw_neg = False
-    for elem in elems:
-        eff, next_int, saw_neg = _step_elem_key(elem, source, next_int, saw_neg)
-        tag = (isinstance(eff, str), eff)
-        if eff is None or tag in seen:
-            return None
-        seen.add(tag)
-    return len(elems)
+    return count_unique_initializers(elems, source)

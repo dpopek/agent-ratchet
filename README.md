@@ -32,12 +32,13 @@ Platforms: Linux and macOS are tested; on Windows git blobs are read without bat
 
 ## Commands
 
-    agent-ratchet [--expect-sha SHA] scan ...
+    agent-ratchet [--expect-sha SHA] scan [--format {text,json}] ...
     agent-ratchet [--expect-sha SHA] baseline-integrity ...
     agent-ratchet [--expect-sha SHA] version [--sha]
     agent-ratchet migrate-imports [--write] [PATH ...]
 
-`scan` takes the arguments of the legacy `ai_slop_scanner.py`, and
+`scan` takes the arguments of the legacy `ai_slop_scanner.py` (plus `--format json`
+for a machine-readable `schema_version: 1` report on stdout), and
 `baseline-integrity` those of the legacy `test_baseline_integrity.py`.
 `--expect-sha` exits 3 unless the installed package was installed from exactly
 that commit (read from the PEP 610 `direct_url.json` record).
@@ -120,8 +121,10 @@ Consumers are configured in `~/.config/guard-fleet/consumers.toml`.
 | `release <tag>` | roll, confirm once, land ring 1 then ring 2 (`--hold-ring-2` stops after ring 1) |
 | `land <tag>` | resume a stopped run or land the held ring 2 |
 | `cleanup [tag]` | remove the fleet's merged leftovers (`--remote` for remote branches) |
-| `self-pin <tag>` | pin the launcher to a release |
+| `self-pin <tag> [--no-local-pins]` | pin the launcher (and configured `[[local_pin]]` targets unless `--no-local-pins`) to a release |
 | `venvs` | report (or `--refresh`) the consumers' virtualenvs |
+
+`consumers.toml` may also declare `[[local_pin]]` targets (`pin_kind = "toml_sha"` for a 40-hex SHA key in a local TOML file, or `pin_kind = "venv_receipt"` for a local receipt file paired with a `uv`-managed `venv`). `status` inspects them offline against `self.lock` (`CURRENT`, `BEHIND`, `VENV-MISMATCH`, `ABSENT`, `MISSING`, `INVALID`), and `self-pin` previews and updates present targets after confirmation.
 
 Exit codes:
 
@@ -208,7 +211,10 @@ What is detected (directives are read only from comments):
   was widened or left unclosed. Editing code under an unchanged window is not an expansion.
 - `php_test_removed` and `php_test_weakened`: PHPUnit tests removed, or with fewer assertions or `expects()`
   calls, lost expected exceptions or data providers, more skips and incompletes (also in `setUp` /
-  `setUpBeforeClass`), or a test class made `abstract`. A pure rename with an unchanged body passes.
+  `setUpBeforeClass`), or a test class made `abstract`. A pure rename with an unchanged body passes, and
+  consolidating $N$ tests into a single method backed by a same-class `@dataProvider` / `#[DataProvider]`
+  passes when the provider yields or returns at least $N$ statically provable, collision-free cases without
+  reducing per-case assertions or expectations.
 - `php_parse_degraded` (exit 2): a changed symbol has a syntax error in the target.
 
 Removing a suppression, closing a window, or adding tests always passes. Renames and moves are paired, so a

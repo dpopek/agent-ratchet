@@ -217,8 +217,15 @@ def _preflight_toml_pin(pin: LocalPin, target_sha: str) -> PlannedLocalPin:
         raw_text = pin.path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"local_pin {pin.short!r}: cannot read {pin.path}: {exc}") from exc
-    rewrite_toml_sha_text(raw_text, pin.toml_table, pin.toml_key, target_sha)
-    old_val = tomllib.loads(raw_text)[pin.toml_table][pin.toml_key]
+    try:
+        parsed = tomllib.loads(raw_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise UsageError(f"local_pin {pin.short!r} ({pin.path}): invalid TOML: {exc}") from exc
+    try:
+        rewrite_toml_sha_text(raw_text, pin.toml_table, pin.toml_key, target_sha)
+    except UsageError as exc:
+        raise UsageError(f"local_pin {pin.short!r} ({pin.path}): {exc}") from exc
+    old_val = parsed[pin.toml_table][pin.toml_key]
     return PlannedLocalPin(pin=pin, old_ref=old_val[:12])
 
 
@@ -278,7 +285,10 @@ def _update_toml_sha(pin: LocalPin, target_sha: str) -> str:
         raw_text = pin.path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"local_pin {pin.short!r}: cannot read {pin.path}: {exc}") from exc
-    updated = rewrite_toml_sha_text(raw_text, pin.toml_table, pin.toml_key, target_sha)
+    try:
+        updated = rewrite_toml_sha_text(raw_text, pin.toml_table, pin.toml_key, target_sha)
+    except UsageError as exc:
+        raise UsageError(f"local_pin {pin.short!r} ({pin.path}): {exc}") from exc
     atomic_write_text(pin.path, updated, mode)
     return f"{pin.short}: updated {pin.path} -> {target_sha[:12]}"
 

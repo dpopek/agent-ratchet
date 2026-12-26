@@ -522,3 +522,93 @@ def test_nested_syntax_errors_in_provider_array_and_yield_fallback_cleanly() -> 
     arr_t, yield_t = _tests(_cls(body, head))
     assert arr_t.provider_cases == 1
     assert yield_t.provider_cases == 1
+
+
+def test_stacked_dynamic_external_and_missing_providers_do_not_pad_cases() -> None:
+    head = (
+        "use PHPUnit\\Framework\\Attributes\\DataProvider;\n"
+        "use PHPUnit\\Framework\\Attributes\\DataProviderExternal;"
+    )
+    body = """
+    public static function varCases(): array {
+        $items = [[1], [2]];
+        return $items;
+    }
+
+    public static function threeCases(): array {
+        return [[1], [2], [3]];
+    }
+
+    #[DataProvider('varCases')]
+    #[DataProviderExternal(Ext::class, 'p')]
+    #[DataProvider('missingLocal')]
+    public function testStackedUnprovable(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('varCases')]
+    #[DataProvider('threeCases')]
+    public function testDynamicPlusThree(int $x): void { $this->assertGreaterThan(0, $x); }"""
+    unprovable_t, dyn_three_t = _tests(_cls(body, head))
+    assert unprovable_t.provider_cases == 1
+    assert dyn_three_t.provider_cases == 3
+
+    from agent_ratchet.php.compare import compare_php_entry
+
+    path = "app/code/V/M/Test/Unit/FooTest.php"
+    base = _cls(
+        """
+    public function testA(): void { $this->assertSame(1, 1); }
+    public function testB(): void { $this->assertSame(2, 2); }""",
+        head,
+    )
+    target = _cls(
+        """
+    public static function varCases(): array { $items = []; return $items; }
+    #[DataProvider('varCases')]
+    #[DataProviderExternal(Ext::class, 'p')]
+    public function testConsolidated(int $x): void { $this->assertSame($x, $x); }""",
+        head,
+    )
+    found = compare_php_entry(base.encode(), target.encode(), path, path, ())
+    assert [v.category for v in found] == ["php_test_removed", "php_test_removed"]
+
+
+def test_generator_yield_key_collisions_bare_yield_and_source_order() -> None:
+    head = "use PHPUnit\\Framework\\Attributes\\DataProvider;"
+    body = """
+    public static function dupStringYields(): iterable {
+        yield 'dup' => [1];
+        yield 'dup' => [2];
+    }
+
+    public static function implicitZeroThenExplicitZero(): iterable {
+        yield [1];
+        yield 0 => [2];
+    }
+
+    public static function explicitZeroThenImplicitOne(): iterable {
+        yield 0 => [1];
+        yield [2];
+    }
+
+    public static function bareYieldMixed(): iterable {
+        yield;
+        yield [1];
+        yield [2];
+    }
+
+    #[DataProvider('dupStringYields')]
+    public function testDupYields(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('implicitZeroThenExplicitZero')]
+    public function testZeroCollision(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('explicitZeroThenImplicitOne')]
+    public function testZeroThenOne(int $x): void { $this->assertGreaterThan(0, $x); }
+
+    #[DataProvider('bareYieldMixed')]
+    public function testBareYield(int $x): void { $this->assertGreaterThan(0, $x); }"""
+    dup_y, zero_col, zero_one, bare_y = _tests(_cls(body, head))
+    assert dup_y.provider_cases == 1
+    assert zero_col.provider_cases == 1
+    assert zero_one.provider_cases == 2
+    assert bare_y.provider_cases == 1

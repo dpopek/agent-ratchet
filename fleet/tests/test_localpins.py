@@ -348,15 +348,24 @@ def test_self_pin_skips_absent_optional_and_rejects_missing_required(
     assert confirm1.reasons == []
     assert not deps1.dirs.self_lock.exists()
 
-    # 1b) Malformed TOML local pin fails fast BEFORE confirm.ask and BEFORE writing self.lock
+    # 1b) Malformed TOML or missing section fails fast with pin name/path BEFORE confirm.ask and self.lock
     broken_cfg = tmp_path / "broken.toml"
     broken_cfg.write_text("[ratchet\nsha = 'bad'\n", encoding="utf-8")
     broken_pin = LocalPin(short="broken-cfg", path=broken_cfg, pin_kind="toml_sha",
                           optional=False, toml_table="ratchet", toml_key="sha")
     confirm_broken = FakeConfirm(["approved"])
     deps_broken = make_deps(fleet_home, confirm=confirm_broken, environ=environ)
-    with pytest.raises(UsageError):
+    with pytest.raises(UsageError, match=r"local_pin 'broken-cfg'.*broken\.toml.*invalid TOML"):
         run_self_pin(deps_broken, git, "v4.0.1", FleetConfig(tmp_path / "wt", (), (broken_pin,)))
+    assert confirm_broken.reasons == []
+    assert not deps_broken.dirs.self_lock.exists()
+
+    no_sec_cfg = tmp_path / "nosec.toml"
+    no_sec_cfg.write_text("[other]\nsha = '" + old_sha + "'\n", encoding="utf-8")
+    no_sec_pin = LocalPin(short="nosec-cfg", path=no_sec_cfg, pin_kind="toml_sha",
+                          optional=False, toml_table="ratchet", toml_key="sha")
+    with pytest.raises(UsageError, match=r"local_pin 'nosec-cfg'.*nosec\.toml.*\[ratchet\]"):
+        run_self_pin(deps_broken, git, "v4.0.1", FleetConfig(tmp_path / "wt", (), (no_sec_pin,)))
     assert confirm_broken.reasons == []
     assert not deps_broken.dirs.self_lock.exists()
 
