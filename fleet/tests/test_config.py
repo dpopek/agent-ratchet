@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from guard_fleet.config import ConfigError, Consumer, expand, load_config
+from guard_fleet.config import ConfigError, Consumer, FleetConfig, LocalPin, expand, load_config
 from guard_fleet.exits import UsageError
 
 ALPHA_IF_RUN = '''
@@ -188,3 +188,110 @@ def test_missing_required_key_and_missing_file(tmp_path):
         load_config(write(tmp_path, ALPHA_IF_RUN.replace('slug = "owner/alpha"\n', "")), home=tmp_path)
     with pytest.raises(ConfigError, match="consumers.toml"):
         load_config(tmp_path / "absent" / "consumers.toml", home=tmp_path)
+
+
+LOCAL_TOML_PIN = '''
+[[local_pin]]
+short = "local-cfg"
+path = "~/cfg/tool.toml"
+pin_kind = "toml_sha"
+toml_table = "ratchet"
+toml_key = "git_rev"
+'''
+
+LOCAL_VENV_PIN = '''
+[[local_pin]]
+short = "local-venv"
+path = "~/state/receipt.json"
+pin_kind = "venv_receipt"
+venv = "~/venvs/ratchet"
+'''
+
+
+def test_loads_toml_sha_and_venv_receipt_local_pins(tmp_path):
+    explicit = LOCAL_VENV_PIN + 'optional = true\nextras = "php,magento"\npython = "3.12"\n'
+    cfg = load_config(write(tmp_path, ALPHA_IF_RUN, LOCAL_TOML_PIN, explicit), home=tmp_path)
+    assert len(cfg.local_pins) == 2
+    p1, p2 = cfg.local_pins
+    assert isinstance(p1, LocalPin)
+    assert p1 == LocalPin(
+        short="local-cfg",
+        path=tmp_path / "cfg/tool.toml",
+        pin_kind="toml_sha",
+        optional=False,
+        toml_table="ratchet",
+        toml_key="git_rev",
+        venv=None,
+        extras="",
+        python="3.11",
+    )
+    assert p2 == LocalPin(
+        short="local-venv",
+        path=tmp_path / "state/receipt.json",
+        pin_kind="venv_receipt",
+        optional=True,
+        toml_table=None,
+        toml_key=None,
+        venv=tmp_path / "venvs/ratchet",
+        extras="php,magento",
+        python="3.12",
+    )
+
+    cfg_defaults = load_config(write(tmp_path, ALPHA_IF_RUN, LOCAL_VENV_PIN), home=tmp_path)
+    d = cfg_defaults.local_pins[0]
+    assert (d.optional, d.extras, d.python) == (False, "", "3.11")
+
+
+def test_local_pin_absent_defaults_to_empty_tuple(tmp_path):
+    cfg = load_config(write(tmp_path, ALPHA_IF_RUN), home=tmp_path)
+    assert cfg.local_pins == ()
+    positional = FleetConfig(cfg.worktree_root, cfg.consumers)
+    assert positional.local_pins == ()
+
+
+def test_local_pin_rejects_duplicate_and_reserved_short(tmp_path):
+    with pytest.raises(ConfigError, match=r"self.*reserved"):
+        load_config(write(tmp_path, ALPHA_IF_RUN, LOCAL_TOML_PIN.replace('"local-cfg"', '"self"')), home=tmp_path)
+    with pytest.raises(ConfigError, match=r"duplicate short 'alpha'"):
+        load_config(write(tmp_path, ALPHA_IF_RUN, LOCAL_TOML_PIN.replace('"local-cfg"', '"alpha"')), home=tmp_path)
+    with pytest.raises(ConfigError, match=r"duplicate short 'local-cfg'"):
+        load_config(write(tmp_path, ALPHA_IF_RUN, LOCAL_TOML_PIN, LOCAL_TOML_PIN), home=tmp_path)
+    with pytest.raises(ConfigError, match=r"short 'Bad'"):
+        load_config(write(tmp_path, ALPHA_IF_RUN, LOCAL_TOML_PIN.replace('"local-cfg"', '"Bad"')), home=tmp_path)
+
+
+@pytest.mark.parametrize("snippet,needle", [
+    (LOCAL_TOML_PIN.replace('toml_table = "ratchet"\n', ""), r"local-cfg: .*toml_table"),
+    (LOCAL_TOML_PIN.replace('toml_key = "git_rev"\n', ""), r"local-cfg: .*toml_key"),
+    (LOCAL_TOML_PIN.replace('"ratchet"', '"ratchet.sub"'), r"local-cfg: .*toml_table"),
+    (LOCAL_TOML_PIN.replace('"git_rev"', '""'), r"local-cfg: .*toml_key"),
+    (LOCAL_TOML_PIN + 'venv = "~/v"\n', r"local-cfg: .*venv"),
+    (LOCAL_TOML_PIN + 'extras = "php"\n', r"local-cfg: .*extras"),
+    (LOCAL_TOML_PIN + 'python = "3.11"\n', r"local-cfg: .*python"),
+    (LOCAL_VENV_PIN.replace('venv = "~/venvs/ratchet"\n', ""), r"local-venv: .*venv"),
+    (LOCAL_VENV_PIN.replace('"~/venvs/ratchet"', '"rel/venv"'), r"local-venv: .*venv.*not absolute"),
+    (LOCAL_VENV_PIN.replace('"~/venvs/ratchet"', '"{dir}/venv"'), r"\{dir\}"),
+    (LOCAL_VENV_PIN + 'toml_table = "ratchet"\n', r"local-venv: .*toml_table"),
+    (LOCAL_VENV_PIN + 'toml_key = "git_rev"\n', r"local-venv: .*toml_key"),
+    (LOCAL_VENV_PIN + 'extras = "PHP"\n', r"local-venv: .*extras"),
+    (LOCAL_VENV_PIN + 'extras = "php,"\n', r"local-venv: .*extras"),
+    (LOCAL_VENV_PIN + 'python = ""\n', r"local-venv: .*python"),
+    (LOCAL_VENV_PIN + 'python = "3.11 dev"\n', r"local-venv: .*python"),
+    (LOCAL_VENV_PIN + 'python = 311\n', r"local-venv: .*python"),
+    (LOCAL_TOML_PIN.replace('"~/cfg/tool.toml"', '"rel/tool.toml"'), r"local-cfg: .*path.*not absolute"),
+    (LOCAL_TOML_PIN.replace('"~/cfg/tool.toml"', '"{dir}/tool.toml"'), r"\{dir\}"),
+    (LOCAL_TOML_PIN + 'optional = "yes"\n', r"local-cfg: .*optional"),
+    (LOCAL_TOML_PIN + 'unknown = 1\n', r"local-cfg: unknown key 'unknown'"),
+    (LOCAL_TOML_PIN.replace('"toml_sha"', '"req"'), r"local-cfg: .*pin_kind"),
+])
+def test_local_pin_rejects_cross_kind_or_missing_keys(tmp_path, snippet, needle):
+    with pytest.raises(ConfigError, match=needle):
+        load_config(write(tmp_path, ALPHA_IF_RUN, snippet), home=tmp_path)
+
+
+@pytest.mark.parametrize("bad_top", ['local_pin = "x"\n', 'local_pin = ["x"]\n'])
+def test_local_pin_rejects_non_table_array(tmp_path, bad_top):
+    path = write(tmp_path, ALPHA_IF_RUN)
+    path.write_text(bad_top + path.read_text())
+    with pytest.raises(ConfigError, match=r"local_pin must be an array of tables"):
+        load_config(path, home=tmp_path)
