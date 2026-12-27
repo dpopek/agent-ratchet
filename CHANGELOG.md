@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.6.0
+
+- Added: `agent-ratchet scan --format {text,json}` emits structured `{"version": 1, "violations": [...]}` findings on stdout while leaving text output unchanged.
+- Added: PHPUnit `@dataProvider` and `#[DataProvider]` consolidation folds a removed test into an expanded same-class test whose provable unique dataset count covers the deleted tests.
+- Added: `guard-fleet`: `[[local_pin]]` entries (`toml_sha`, `venv_receipt`) in `consumers.toml` are reported in `guard-fleet status` (`local pins:` / `VENV-MISMATCH`) and updated atomically during `guard-fleet self-pin`.
+
 ## 4.5.1
 
 - Fixed: Magento: the plugin exemption no longer applies to a module registered only in a comment or to anonymous-class methods; a `di.xml` plugin type with a leading backslash or whitespace now matches.
